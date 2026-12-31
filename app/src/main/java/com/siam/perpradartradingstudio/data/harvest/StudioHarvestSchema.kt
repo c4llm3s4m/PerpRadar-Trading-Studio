@@ -249,6 +249,14 @@ object StudioHarvestSchema {
         "exitStage", "exitOfDeltaPct", "exitTsiPct"
     ).joinToString(",")
 
+    val baselineSchemaDoc: StudioSchemaDoc = StudioSchemaDoc(
+        schemaVersion = PERP_RADAR_SCHEMA_VERSION,
+        studioSchemaVersion = STUDIO_SCHEMA_VERSION,
+        headerFingerprint = baselineHeaderFingerprint,
+        columnCount = baselineColumns.size,
+        columns = baselineColumns
+    )
+
     val schemaDoc: StudioSchemaDoc = StudioSchemaDoc(
         schemaVersion = PERP_RADAR_SCHEMA_VERSION,
         studioSchemaVersion = STUDIO_SCHEMA_VERSION,

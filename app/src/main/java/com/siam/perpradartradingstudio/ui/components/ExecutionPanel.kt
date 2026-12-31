@@ -48,6 +48,7 @@ import com.siam.perpradartradingstudio.data.model.PaperAccountSnapshot
 import com.siam.perpradartradingstudio.data.model.PaperPosition
 import com.siam.perpradartradingstudio.data.model.PendingLimitOrder
 import com.siam.perpradartradingstudio.data.trading.PaperTradingEngine
+import com.siam.perpradartradingstudio.ui.chart.formatPriceShort
 import com.siam.perpradartradingstudio.ui.theme.AccentBlue
 import com.siam.perpradartradingstudio.ui.theme.AmberWarning
 import com.siam.perpradartradingstudio.ui.theme.CardBackground
@@ -70,6 +71,11 @@ fun ExecutionPanel(
     priceDecimals: Int,
     account: PaperAccountSnapshot,
     activePosition: PaperPosition?,
+    modifier: Modifier = Modifier,
+    isLoadingChart: Boolean = false,
+    openPositionsForSymbol: List<PaperPosition> = listOfNotNull(activePosition),
+    otherOpenPositions: List<PaperPosition> = emptyList(),
+    onSwitchSymbol: (String) -> Unit = {},
     onExecuteOrder: (
         side: OrderSide,
         orderType: OrderType,
@@ -80,12 +86,11 @@ fun ExecutionPanel(
         takeProfitPrice: Double?,
         entryTag: EntryTag,
         note: String
-    ) -> Unit,
+    ) -> Boolean,
     onUpdateSlTp: (positionId: String, newSl: Double?, newTp: Double?) -> Unit,
     onClosePosition: (positionId: String, exitTag: ExitTag, fraction: Double) -> Unit,
     onCancelLimitOrder: (orderId: String) -> Unit,
-    onResetAccount: () -> Unit,
-    modifier: Modifier = Modifier
+    onResetAccount: () -> Unit
 ) {
     var side by remember { mutableStateOf(OrderSide.LONG) }
     var orderType by remember { mutableStateOf(OrderType.MARKET) }
@@ -120,9 +125,9 @@ fun ExecutionPanel(
         tpText = fmtPrice(tp, priceDecimals)
     }
 
-    // Keep limit price primed cleanly when switching to LIMIT
-    LaunchedEffect(orderType, symbol) {
-        if (orderType == OrderType.LIMIT && limitPriceText.isBlank() && livePrice > 0.0) {
+    // Keep limit price primed cleanly when switching to LIMIT (wait until chart finishes loading)
+    LaunchedEffect(orderType, symbol, isLoadingChart) {
+        if (orderType == OrderType.LIMIT && !isLoadingChart && limitPriceText.isBlank() && livePrice > 0.0) {
             limitPriceText = fmtPrice(livePrice, priceDecimals)
         }
     }
@@ -137,15 +142,23 @@ fun ExecutionPanel(
         // Isolated Paper Account Header
         AccountSummaryCard(account = account, onResetAccount = onResetAccount)
 
-        // Active Position Card (if open on current symbol)
-        if (activePosition != null) {
+        // All open positions on current symbol
+        for (pos in openPositionsForSymbol) {
             ActivePositionCard(
-                pos = activePosition,
+                pos = pos,
                 priceDecimals = priceDecimals,
                 selectedExitTag = exitTag,
                 onSelectExitTag = { exitTag = it },
                 onUpdateSlTp = onUpdateSlTp,
-                onClose = { frac -> onClosePosition(activePosition.id, exitTag, frac) }
+                onClose = { frac -> onClosePosition(pos.id, exitTag, frac) }
+            )
+        }
+
+        // Compact overview of open positions on other symbols (click to switch)
+        if (otherOpenPositions.isNotEmpty()) {
+            OtherOpenPositionsCard(
+                positions = otherOpenPositions,
+                onSwitchSymbol = onSwitchSymbol
             )
         }
 
@@ -385,7 +398,7 @@ fun ExecutionPanel(
 
         Button(
             onClick = {
-                onExecuteOrder(
+                val accepted = onExecuteOrder(
                     side,
                     orderType,
                     leverage,
@@ -396,9 +409,11 @@ fun ExecutionPanel(
                     entryTag,
                     noteText
                 )
-                noteText = ""
+                if (accepted) {
+                    noteText = ""
+                }
             },
-            enabled = marginUsd > 0.0 && refPrice > 0.0,
+            enabled = !isLoadingChart && marginUsd > 0.0 && refPrice > 0.0,
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (side == OrderSide.LONG) GreenPositive else CoralNegative,
                 contentColor = Color(0xFF0A0C0E)
@@ -568,7 +583,13 @@ private fun ActivePositionCard(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 modifier = Modifier.weight(1f)
             )
-            TextButton(onClick = { onUpdateSlTp(pos.id, slEdit.toDoubleOrNull(), tpEdit.toDoubleOrNull()) }) {
+            TextButton(
+                onClick = {
+                    val parsedSl = if (slEdit.isBlank()) null else slEdit.toDoubleOrNull() ?: pos.stopLossPrice
+                    val parsedTp = if (tpEdit.isBlank()) null else tpEdit.toDoubleOrNull() ?: pos.takeProfitPrice
+                    onUpdateSlTp(pos.id, parsedSl, parsedTp)
+                }
+            ) {
                 Text("Set", fontSize = 10.sp, color = AccentBlue)
             }
         }
@@ -652,6 +673,50 @@ private fun PendingOrdersCard(
 }
 
 @Composable
+private fun OtherOpenPositionsCard(
+    positions: List<PaperPosition>,
+    onSwitchSymbol: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(CardBackground)
+            .border(1.dp, ElevatedBorder, RoundedCornerShape(6.dp))
+            .padding(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text("Other Open Positions (${positions.size})", color = GrayText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+        for (pos in positions) {
+            val isLong = pos.side == OrderSide.LONG
+            val pnlCol = if (pos.netUnrealizedPnlUsd >= 0.0) GreenPositive else CoralNegative
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { onSwitchSymbol(pos.symbol) }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${pos.symbol} · ${pos.side.label} ${pos.leverage}x",
+                    color = if (isLong) GreenPositive else CoralNegative,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "${if (pos.netUnrealizedPnlUsd >= 0.0) "+" else ""}${"%.2f".format(Locale.US, pos.netUnrealizedPnlUsd)}",
+                    color = pnlCol,
+                    fontSize = 10.sp,
+                    style = TabularStyle
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SideTogglePill(
     label: String,
     selected: Boolean,
@@ -678,7 +743,7 @@ private fun SideTogglePill(
 }
 
 private fun fmtPrice(price: Double, decimals: Int): String =
-    String.format(Locale.US, "%.${decimals.coerceIn(2, 6)}f", price)
+    formatPriceShort(price, decimals)
 
 private fun formatDuration(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)

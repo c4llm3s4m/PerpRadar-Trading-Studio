@@ -61,7 +61,8 @@ data class PendingLimitOrder(
     val entryTag: EntryTag,
     val note: String = "",
     val placedAtMs: Long,
-    val decisionBarCloseTimeMs: Long
+    val decisionBarCloseTimeMs: Long,
+    val reservedFeeUsd: Double = 0.0
 )
 
 @Serializable

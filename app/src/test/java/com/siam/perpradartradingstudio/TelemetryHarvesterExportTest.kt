@@ -103,6 +103,7 @@ class TelemetryHarvesterExportTest {
 
             val bundle = HarvestZipExporter.exportToZip(harvester, exportDir, activeTimeframe = "5m")
             assertTrue(bundle.zipFile.exists())
+            assertTrue(bundle.zipFile.name.startsWith("perp_radar_ml_studio_"))
             assertEquals(10, bundle.manifest.baselineRowCount)
             assertEquals(1, bundle.manifest.tradeCount)
             assertEquals(1, bundle.manifest.closedTradeCount)
@@ -112,6 +113,7 @@ class TelemetryHarvesterExportTest {
             ZipFile(bundle.zipFile).use { zip ->
                 val names = zip.entries().toList().map { it.name }.toSet()
                 assertTrue(names.contains("manifest.json"))
+                assertTrue(names.contains("schema_v4_studio.json"))
                 assertTrue(names.contains("schema_studio_v1.json"))
                 assertTrue(names.contains("baseline_bars.csv"))
                 assertTrue(names.contains("bars_5m.csv"))
@@ -128,6 +130,59 @@ class TelemetryHarvesterExportTest {
                 assertFalse(summaryCsv.contains(secretNote))
                 // Preserved inside human journal JSON
                 assertTrue(journalJson.contains(secretNote))
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun harvester_seedPreHistoryDoesNotPolluteBaselineAndZipPartitionsByTimeframe() {
+        val tmpDir = Files.createTempDirectory("studio_harvest_tf_test").toFile()
+        val exportDir = File(tmpDir, "exports")
+        try {
+            val harvester = TelemetryHarvester(harvestDir = tmpDir, preBarsCount = 5, postBarsCount = 3)
+            val preSnaps = (0..4).map { snap(it) }
+            harvester.seedPreHistory("BTCUSDT", "5m", preSnaps)
+            assertEquals(0, harvester.status.value.baselineBarCount)
+
+            // Feed one 5m closed bar and one 15m closed bar
+            val bar5m = snap(5)
+            val bar15m = snap(6).let { s ->
+                s.copy(row = s.row.copy(timeframe = "15m"), futuresDataPeriodUsed = "15m")
+            }
+            harvester.onClosedBar(bar5m)
+            harvester.onClosedBar(bar15m)
+            assertEquals(2, harvester.status.value.baselineBarCount)
+
+            // Record trade on 5m -> PRE window must contain the seeded history
+            val pos = PaperPosition(
+                id = "trade_pre", symbol = "BTCUSDT", timeframe = "5m",
+                side = OrderSide.LONG, orderType = OrderType.MARKET, leverage = 2,
+                initialMarginUsd = 500.0, remainingMarginUsd = 500.0,
+                initialNotionalUsd = 1000.0, remainingNotionalUsd = 1000.0,
+                remainingQuantity = 9.0, entryPrice = 106.0, currentPrice = 106.0,
+                stopLossPrice = null, takeProfitPrice = null, liquidationPrice = 55.0,
+                entryFeeUsd = 0.5, lastFundingSettledAtMs = bar5m.capturedAtMs,
+                entryTag = EntryTag.BREAKOUT, note = "",
+                decisionBarCloseTimeMs = bar5m.decisionBarCloseTimeMs,
+                entryExecutionTimeMs = bar5m.capturedAtMs,
+                intraBarDeltaMs = bar5m.capturedAtMs - bar5m.decisionBarCloseTimeMs
+            )
+            val rec = harvester.recordTradeEntry(pos, bar5m)
+            assertEquals(5, rec.preWindow.size)
+
+            val bundle = HarvestZipExporter.exportToZip(harvester, exportDir, activeTimeframe = "5m")
+            ZipFile(bundle.zipFile).use { zip ->
+                val names = zip.entries().toList().map { it.name }.toSet()
+                assertTrue(names.contains("bars_5m.csv"))
+                assertTrue(names.contains("bars_15m.csv"))
+                val csv5m = zip.getInputStream(zip.getEntry("bars_5m.csv")).bufferedReader().readLines().filter { it.isNotBlank() }
+                val csv15m = zip.getInputStream(zip.getEntry("bars_15m.csv")).bufferedReader().readLines().filter { it.isNotBlank() }
+                assertEquals(2, csv5m.size) // header + 1 row
+                assertEquals(2, csv15m.size) // header + 1 row
+                assertTrue(csv5m[1].contains(",5m,"))
+                assertTrue(csv15m[1].contains(",15m,"))
             }
         } finally {
             tmpDir.deleteRecursively()

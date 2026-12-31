@@ -1,11 +1,14 @@
 package com.siam.perpradartradingstudio
 
+import com.siam.perpradartradingstudio.data.engine.BarAlignedTelemetrySeriesBuilder
 import com.siam.perpradartradingstudio.data.engine.RavvEngine
 import com.siam.perpradartradingstudio.data.engine.RawIntensityEngine
 import com.siam.perpradartradingstudio.data.engine.TsiEngine
+import com.siam.perpradartradingstudio.data.model.GlobalLongShortRatioResponse
 import com.siam.perpradartradingstudio.data.model.IndicatorSettings
 import com.siam.perpradartradingstudio.data.model.KlineCandle
 import com.siam.perpradartradingstudio.data.model.OpenInterestHistResponse
+import com.siam.perpradartradingstudio.data.model.PremiumIndexResponse
 import com.siam.perpradartradingstudio.data.model.ValtMoveMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -104,5 +107,57 @@ class IndicatorEnginesTest {
         assertEquals(last.tsiRaw * last.volScaleFactor, last.tsi, 1e-6)
         assertTrue("Expected high retention on monotonically rising OI", last.retentionScore >= 99.0)
         assertTrue(last.tsi in 0.0..100.0)
+    }
+
+    @Test
+    fun tsi_alignsBinancePlus1msBoundaryWithoutShiftingBack() {
+        val candles = makeTrendingCandles(3)
+        // Binance `/futures/data/*` timestamps sit at closeTime + 1ms (e.g. 10:05:00.000 vs 10:04:59.999)
+        val oiHist = candles.mapIndexed { idx, c ->
+            OpenInterestHistResponse("BTCUSDT", (100.0 + idx * 50.0).toString(), "100000", c.closeTime + 1L)
+        }
+        val aligned = TsiEngine.alignSeriesBackward(candles, oiHist, { it.timestamp }) { it.oiContractsDouble }
+        assertEquals(100.0, aligned[0]!!, 1e-6)
+        assertEquals(150.0, aligned[1]!!, 1e-6)
+        assertEquals(200.0, aligned[2]!!, 1e-6)
+    }
+
+    @Test
+    fun tsi_1mSkips5mOiForwardFillSpikes() {
+        val candles = makeTrendingCandles(25)
+        val oiHist = candles.mapIndexed { idx, c ->
+            OpenInterestHistResponse("BTCUSDT", (10_000.0 + idx * 500.0).toString(), "1000000", c.closeTime + 1L)
+        }
+        val pts1m = TsiEngine.evaluate(candles, oiHist, timeframe = "1m")
+        assertTrue(pts1m.all { it.upperScore == 0.0 && it.retentionScore == 50.0 })
+    }
+
+    @Test
+    fun seriesBuilder_preventsHistoricalFundingAndBasisLookahead() {
+        val candles = makeTrendingCandles(10)
+        val globalLs = candles.map { c ->
+            GlobalLongShortRatioResponse("BTCUSDT", "1.0", "0.5", "0.5", c.closeTime + 1L)
+        }
+        val prem = PremiumIndexResponse("BTCUSDT", "105.0", "100.0", "0.001", 1_700_006_400_000L)
+        val bundle = BarAlignedTelemetrySeriesBuilder.build(
+            candles = candles,
+            timeframe = "5m",
+            openInterestHist = emptyList(),
+            topTraderPosition = emptyList(),
+            globalLongShort = globalLs,
+            premiumIndex = prem,
+            latestConfirmedStage = "RANGEBOUND / ROTATION",
+            latestIsChoppy = false
+        )
+        for (i in 0 until bundle.alignedBars.lastIndex) {
+            val bar = bundle.alignedBars[i]
+            assertNull("Historical bar $i must not carry live funding", bar.oiFundingRatePct)
+            assertNull("Historical bar $i must not carry live basis", bar.oiMarkIndexBasisPct)
+            assertEquals("Historical crowding must reflect only globalLS (1.0 -> 0)", 0, bar.crowdingRiskScore)
+        }
+        val last = bundle.alignedBars.last()
+        assertNotNull(last.oiFundingRatePct)
+        assertNotNull(last.oiMarkIndexBasisPct)
+        assertTrue("Last bar crowding should include live funding+basis", (last.crowdingRiskScore ?: 0) > 0)
     }
 }

@@ -57,15 +57,76 @@ class SymbolWindowHistory {
     @Synchronized
     fun getDirEffHistory(tf: String): List<Double> =
         dirEffBuffers[tf]?.toList() ?: emptyList()
+
+    @Synchronized
+    fun clear() {
+        tfWindowBuffers.clear()
+        dirEffBuffers.clear()
+        lastProcessedTfCloseTime.clear()
+    }
 }
 
 class SymbolSession(
     val symbol: String,
     private val windowHistory: SymbolWindowHistory = SymbolWindowHistory()
 ) {
+    enum class LiveKlineUpsertResult {
+        UPDATED,
+        BAR_TURNED,
+        IGNORED_STALE
+    }
+
     companion object {
         const val MAX_KLINES = 300
         const val MAX_HISTORY_ROWS = 300
+
+        /**
+         * Returns true iff [candidate] is strictly fresher than [baseline]
+         * (newer bar openTime, or for the same bar, higher monotonic trades/volume/quoteVolume).
+         */
+        fun isCandleFresher(candidate: KlineCandle, baseline: KlineCandle): Boolean {
+            if (candidate.openTime != baseline.openTime) {
+                return candidate.openTime > baseline.openTime
+            }
+            if (candidate.trades != baseline.trades) {
+                return candidate.trades > baseline.trades
+            }
+            if (candidate.volume != baseline.volume) {
+                return candidate.volume > baseline.volume
+            }
+            return candidate.quoteVolume > baseline.quoteVolume
+        }
+
+        /**
+         * Merges an authoritative REST kline window [incoming] with cached [existing] klines on
+         * the same timeframe without letting a lagging REST poll drop a newer WS bar or revert
+         * a fresher trailing candle.
+         */
+        fun mergeKlinesPreservingFresherTrailing(
+            existing: List<KlineCandle>,
+            incoming: List<KlineCandle>,
+            maxKlines: Int = MAX_KLINES
+        ): List<KlineCandle> {
+            if (incoming.isEmpty()) return existing.takeLast(maxKlines)
+            if (existing.isEmpty()) return incoming.takeLast(maxKlines)
+
+            val byOpenTime = sortedMapOf<Long, KlineCandle>()
+            for (c in incoming) {
+                byOpenTime[c.openTime] = c
+            }
+            val restLastOpenTime = byOpenTime.lastKey()
+            for (ex in existing) {
+                if (ex.openTime > restLastOpenTime) {
+                    byOpenTime[ex.openTime] = ex
+                } else if (ex.openTime == restLastOpenTime) {
+                    val restBar = byOpenTime[restLastOpenTime]
+                    if (restBar != null && isCandleFresher(candidate = ex, baseline = restBar)) {
+                        byOpenTime[restLastOpenTime] = ex
+                    }
+                }
+            }
+            return byOpenTime.values.toList().takeLast(maxKlines)
+        }
     }
 
     @Volatile
@@ -124,6 +185,7 @@ class SymbolSession(
         lastSyncedKlineOpenTime = -1L
         lastSyncedActiveKlineDelta = 0.0
         lastSeededClosedCloseTime = -1L
+        windowHistory.clear()
     }
 
     @Synchronized
@@ -149,17 +211,21 @@ class SymbolSession(
         this.openInterestHist = openInterestHist.takeLast(MAX_HISTORY_ROWS)
         this.globalLongShort = globalLongShort.takeLast(MAX_HISTORY_ROWS)
         this.topTraderPosition = topTraderPosition.takeLast(MAX_HISTORY_ROWS)
-        this.klines = klines.takeLast(MAX_KLINES)
-        this.activeCandleOpen = this.klines.lastOrNull()?.open ?: 0.0
+        val mergedKlines = mergeKlinesPreservingFresherTrailing(this.klines, klines, MAX_KLINES)
+        this.klines = mergedKlines
+        this.activeCandleOpen = mergedKlines.lastOrNull()?.open ?: 0.0
         this.lastSeenMs = nowMs
     }
 
     /**
-     * Applies a real-time kline WebSocket update in-place without REST polling.
-     * Returns true when a candle closed and a new bar opened.
+     * Applies a real-time kline WebSocket update in-place without REST polling,
+     * rejecting out-of-order stale ticks that would regress a fresher trailing candle.
      */
     @Synchronized
-    fun upsertLiveKline(candle: KlineCandle, nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun upsertLiveKlineWithResult(
+        candle: KlineCandle,
+        nowMs: Long = System.currentTimeMillis()
+    ): LiveKlineUpsertResult {
         val current = klines.toMutableList()
         if (current.isEmpty()) {
             current.add(candle)
@@ -167,17 +233,20 @@ class SymbolSession(
             livePrice = candle.close
             activeCandleOpen = candle.open
             lastSeenMs = nowMs
-            return false
+            return LiveKlineUpsertResult.UPDATED
         }
         val last = current.last()
         return when {
             candle.openTime == last.openTime -> {
+                if (isCandleFresher(candidate = last, baseline = candle)) {
+                    return LiveKlineUpsertResult.IGNORED_STALE
+                }
                 current[current.lastIndex] = candle
                 klines = current
                 livePrice = candle.close
                 activeCandleOpen = candle.open
                 lastSeenMs = nowMs
-                false
+                LiveKlineUpsertResult.UPDATED
             }
             candle.openTime > last.openTime -> {
                 current.add(candle)
@@ -185,11 +254,19 @@ class SymbolSession(
                 livePrice = candle.close
                 activeCandleOpen = candle.open
                 lastSeenMs = nowMs
-                true
+                LiveKlineUpsertResult.BAR_TURNED
             }
-            else -> false
+            else -> LiveKlineUpsertResult.IGNORED_STALE
         }
     }
+
+    /**
+     * Applies a real-time kline WebSocket update in-place without REST polling.
+     * Returns true when a candle closed and a new bar opened.
+     */
+    @Synchronized
+    fun upsertLiveKline(candle: KlineCandle, nowMs: Long = System.currentTimeMillis()): Boolean =
+        upsertLiveKlineWithResult(candle, nowMs) == LiveKlineUpsertResult.BAR_TURNED
 
     @Synchronized
     fun getSnapshots(): List<FlowSnapshot> = snapshotBuffer.toList()

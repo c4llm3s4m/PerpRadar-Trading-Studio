@@ -132,6 +132,7 @@ fun TradingChartCanvas(
         PathEffect.dashPathEffect(floatArrayOf(crosshairDashPx * 1.4f, crosshairDashPx))
     }
     val dragHitThresholdPx = with(density) { 16.dp.toPx() }
+    val handleGrabZoneW = with(density) { 88.dp.toPx() }
     val pillPadH = with(density) { 4.dp.toPx() }
     val pillPadV = with(density) { 2.dp.toPx() }
     val minBarPx = with(density) { 2.dp.toPx() }
@@ -209,54 +210,6 @@ fun TradingChartCanvas(
                     val minPAtDown = layoutMetrics[0]
                     val maxPAtDown = layoutMetrics[1]
 
-                    // Section 5.6: Pre-Phase-1 Y-hit test for draggable SL/TP lines (16.dp threshold)
-                    val hitLineId = ChartCrosshairMath.hitTestDraggablePriceLine(
-                        touchY = down.position.y,
-                        mainTop = mainTop,
-                        mainH = mainH,
-                        minP = minPAtDown,
-                        maxP = maxPAtDown,
-                        lines = curPriceLines.map { Triple(it.id, it.price, it.draggable) },
-                        hitThresholdPx = dragHitThresholdPx
-                    )
-                    if (hitLineId != null) {
-                        val startLine = curPriceLines.firstOrNull { it.id == hitLineId }
-                        if (startLine != null) {
-                            draggingLineId = hitLineId
-                            var latestPrice = startLine.price
-                            draggingPreviewPrice = latestPrice
-                            down.consume()
-                            try {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val pressed = event.changes.filter { it.pressed }
-                                    if (pressed.isEmpty()) break
-                                    val ch = pressed.first()
-                                    val rawY = ch.position.y.coerceIn(mainTop, mainTop + mainH)
-                                    val newPrice = ChartCrosshairMath.priceForY(
-                                        y = rawY,
-                                        mainTop = mainTop,
-                                        mainH = mainH,
-                                        minP = minPAtDown,
-                                        maxP = maxPAtDown
-                                    )
-                                    if (newPrice.isFinite() && newPrice > 0.0) {
-                                        latestPrice = newPrice
-                                        draggingPreviewPrice = newPrice
-                                        curOnLineDragged(hitLineId, newPrice)
-                                    }
-                                    ch.consume()
-                                }
-                                if (latestPrice.isFinite() && latestPrice > 0.0) {
-                                    curOnLineDragEnd(hitLineId, latestPrice)
-                                }
-                            } finally {
-                                draggingLineId = null
-                            }
-                            return@awaitEachGesture
-                        }
-                    }
-
                     fun emitCrosshairAt(pos: Offset) {
                         val list = curCandles
                         val idx = ChartCrosshairMath.mapTouchToCandleIndex(
@@ -292,58 +245,126 @@ fun TradingChartCanvas(
                         curOnScrolledAway(scrollRightOffsetBars < -2.5f)
                     }
 
+                    // Section 5.6: Pre-Phase-1 Y-hit test for draggable SL/TP lines (16.dp threshold).
+                    // Immediate grab on left handle zone or right price axis; center chart disambiguates
+                    // vertical drag (SL/TP) vs horizontal pan vs multi-touch pinch.
+                    val hitLineId = ChartCrosshairMath.hitTestDraggablePriceLine(
+                        touchY = down.position.y,
+                        mainTop = mainTop,
+                        mainH = mainH,
+                        minP = minPAtDown,
+                        maxP = maxPAtDown,
+                        lines = curPriceLines.map { Triple(it.id, it.price, it.draggable) },
+                        hitThresholdPx = dragHitThresholdPx
+                    )
+                    val hitLine = hitLineId?.let { id -> curPriceLines.firstOrNull { it.id == id } }
+                    var startLineDragAtY: Float? = null
+                    if (hitLine != null && (down.position.x <= handleGrabZoneW || down.position.x >= plotW)) {
+                        down.consume()
+                        startLineDragAtY = down.position.y
+                    }
+
                     var isScrubbing = false
                     var isTransforming = false
                     var lastPos = down.position
 
-                    // Phase 1: tap release, drag past slop, pinch, or 200ms long-press crosshair scrub
-                    val phase1Result = withTimeoutOrNull(CROSSHAIR_LONG_PRESS_MS) {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.isEmpty()) return@withTimeoutOrNull "TAP"
-                            if (pressed.size >= 2) {
-                                isTransforming = true
-                                return@withTimeoutOrNull "TRANSFORM"
+                    if (startLineDragAtY == null) {
+                        // Phase 1: tap release, drag past slop (disambiguating SL/TP vertical drag), pinch, or 200ms long-press
+                        val phase1Result = withTimeoutOrNull(CROSSHAIR_LONG_PRESS_MS) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) return@withTimeoutOrNull "TAP"
+                                if (pressed.size >= 2) {
+                                    isTransforming = true
+                                    return@withTimeoutOrNull "TRANSFORM"
+                                }
+                                val change = pressed.first()
+                                lastPos = change.position
+                                val delta = change.position - down.position
+                                if (delta.getDistance() > touchSlop) {
+                                    if (hitLine != null && abs(delta.y) > abs(delta.x)) {
+                                        if (change.positionChanged()) change.consume()
+                                        return@withTimeoutOrNull "SLTP_DRAG"
+                                    }
+                                    isTransforming = true
+                                    handleTransform(event.calculatePan().x, event.calculateZoom())
+                                    if (change.positionChanged()) change.consume()
+                                    return@withTimeoutOrNull "TRANSFORM"
+                                }
                             }
-                            val change = pressed.first()
-                            lastPos = change.position
-                            if ((change.position - down.position).getDistance() > touchSlop) {
-                                isTransforming = true
-                                handleTransform(event.calculatePan().x, event.calculateZoom())
-                                if (change.positionChanged()) change.consume()
-                                return@withTimeoutOrNull "TRANSFORM"
+                        }
+
+                        if (phase1Result == "SLTP_DRAG" && hitLine != null) {
+                            startLineDragAtY = lastPos.y
+                        } else if (phase1Result == "TAP") {
+                            val list = curCandles
+                            val tappedIdx = ChartCrosshairMath.mapTouchToCandleIndex(
+                                touchX = down.position.x,
+                                touchY = down.position.y,
+                                plotW = plotW,
+                                usableH = usableH,
+                                barWidthPx = barWidthPx,
+                                scrollRightOffsetBars = scrollRightOffsetBars,
+                                candleCount = list.size
+                            )
+                            if (tappedIdx != null) {
+                                val c = list[tappedIdx]
+                                if (curCrosshairTs == c.openTimeMs) {
+                                    curOnCrosshair(null, null)
+                                } else {
+                                    emitCrosshairAt(down.position)
+                                }
                             }
+                            return@awaitEachGesture
+                        } else if (phase1Result == null && down.position.x in 0f..plotW && down.position.y in 0f..usableH) {
+                            isScrubbing = true
+                            emitCrosshairAt(lastPos)
+                        } else if (phase1Result == null) {
+                            isTransforming = true
                         }
                     }
 
-                    if (phase1Result == "TAP") {
-                        val list = curCandles
-                        val tappedIdx = ChartCrosshairMath.mapTouchToCandleIndex(
-                            touchX = down.position.x,
-                            touchY = down.position.y,
-                            plotW = plotW,
-                            usableH = usableH,
-                            barWidthPx = barWidthPx,
-                            scrollRightOffsetBars = scrollRightOffsetBars,
-                            candleCount = list.size
-                        )
-                        if (tappedIdx != null) {
-                            val c = list[tappedIdx]
-                            if (curCrosshairTs == c.openTimeMs) {
-                                curOnCrosshair(null, null)
-                            } else {
-                                emitCrosshairAt(down.position)
+                    if (startLineDragAtY != null && hitLine != null) {
+                        draggingLineId = hitLine.id
+                        var latestPrice = hitLine.price
+                        draggingPreviewPrice = latestPrice
+                        val clampedInitY = startLineDragAtY.coerceIn(mainTop, mainTop + mainH)
+                        val initP = ChartCrosshairMath.priceForY(clampedInitY, mainTop, mainH, minPAtDown, maxPAtDown)
+                        if (initP.isFinite() && initP > 0.0) {
+                            latestPrice = initP
+                            draggingPreviewPrice = initP
+                            curOnLineDragged(hitLine.id, initP)
+                        }
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+                                if (pressed.size >= 2) break
+                                val ch = pressed.first()
+                                val rawY = ch.position.y.coerceIn(mainTop, mainTop + mainH)
+                                val newPrice = ChartCrosshairMath.priceForY(
+                                    y = rawY,
+                                    mainTop = mainTop,
+                                    mainH = mainH,
+                                    minP = minPAtDown,
+                                    maxP = maxPAtDown
+                                )
+                                if (newPrice.isFinite() && newPrice > 0.0) {
+                                    latestPrice = newPrice
+                                    draggingPreviewPrice = newPrice
+                                    curOnLineDragged(hitLine.id, newPrice)
+                                }
+                                ch.consume()
                             }
+                            if (latestPrice.isFinite() && latestPrice > 0.0) {
+                                curOnLineDragEnd(hitLine.id, latestPrice)
+                            }
+                        } finally {
+                            draggingLineId = null
                         }
                         return@awaitEachGesture
-                    }
-
-                    if (phase1Result == null && down.position.x in 0f..plotW && down.position.y in 0f..usableH) {
-                        isScrubbing = true
-                        emitCrosshairAt(lastPos)
-                    } else if (phase1Result == null) {
-                        isTransforming = true
                     }
 
                     // Phase 2: scrub OR pan/zoom until all pointers lift
@@ -448,7 +469,13 @@ fun TradingChartCanvas(
             val y = mainTop + (frac * mainH).toFloat()
             drawLine(StudioChartColors.Grid, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f)
             val res = textMeasurer.measure(formatPriceShort(p, pricePrecision), axisStyle)
-            drawText(res, topLeft = Offset(plotW + 4f, (y - res.size.height / 2f).coerceIn(0f, mainH - res.size.height)))
+            drawText(
+                res,
+                topLeft = Offset(
+                    plotW + 4f,
+                    (y - res.size.height / 2f).coerceIn(0f, (mainH - res.size.height).coerceAtLeast(0f))
+                )
+            )
         }
 
         // === PANE 1: MAIN PRICE ACTION (strictly clipped) ===
@@ -522,7 +549,9 @@ fun TradingChartCanvas(
                         }
                         drawPath(arrow, StudioChartColors.GreenBright)
                         val res = textMeasurer.measure(marker.label, markerStyle)
-                        drawText(res, topLeft = Offset((x - res.size.width / 2f).coerceIn(2f, plotW - res.size.width - 2f), (baseY + 9f).coerceAtMost(mainTop + mainH - res.size.height - 2f)))
+                        val maxX = (plotW - res.size.width - 2f).coerceAtLeast(2f)
+                        val maxY = (mainTop + mainH - res.size.height - 2f).coerceAtLeast(mainTop + 2f)
+                        drawText(res, topLeft = Offset((x - res.size.width / 2f).coerceIn(2f, maxX), (baseY + 9f).coerceIn(mainTop + 2f, maxY)))
                     }
                     TradeMarkerKind.ENTRY_SHORT -> {
                         val baseY = yForPrice(c.high) - 6f
@@ -534,14 +563,16 @@ fun TradingChartCanvas(
                         }
                         drawPath(arrow, StudioChartColors.Bear)
                         val res = textMeasurer.measure(marker.label, markerStyle)
-                        drawText(res, topLeft = Offset((x - res.size.width / 2f).coerceIn(2f, plotW - res.size.width - 2f), (baseY - 9f - res.size.height).coerceAtLeast(mainTop + 2f)))
+                        val maxX = (plotW - res.size.width - 2f).coerceAtLeast(2f)
+                        drawText(res, topLeft = Offset((x - res.size.width / 2f).coerceIn(2f, maxX), (baseY - 9f - res.size.height).coerceAtLeast(mainTop + 2f)))
                     }
                     TradeMarkerKind.EXIT_PROFIT, TradeMarkerKind.EXIT_LOSS -> {
                         val dotCol = if (marker.kind == TradeMarkerKind.EXIT_PROFIT) StudioChartColors.GreenBright else StudioChartColors.Orange
                         val y = yForPrice(c.high) - 10f
                         drawCircle(dotCol, radius = 4f, center = Offset(x, y))
                         val res = textMeasurer.measure(marker.label, markerStyle)
-                        drawText(res, topLeft = Offset((x - res.size.width / 2f).coerceIn(2f, plotW - res.size.width - 2f), (y - res.size.height - 3f).coerceAtLeast(mainTop + 2f)))
+                        val maxX = (plotW - res.size.width - 2f).coerceAtLeast(2f)
+                        drawText(res, topLeft = Offset((x - res.size.width / 2f).coerceIn(2f, maxX), (y - res.size.height - 3f).coerceAtLeast(mainTop + 2f)))
                     }
                 }
             }
@@ -563,7 +594,8 @@ fun TradingChartCanvas(
                 )
                 val tag = if (line.draggable) "⋮ ${line.label}" else line.label
                 val lblRes = textMeasurer.measure(tag, labelStyle)
-                val tagTop = (y - lblRes.size.height - 4f).coerceIn(mainTop + 2f, mainTop + mainH - lblRes.size.height - 4f)
+                val maxTagTop = (mainTop + mainH - lblRes.size.height - 4f).coerceAtLeast(mainTop + 2f)
+                val tagTop = (y - lblRes.size.height - 4f).coerceIn(mainTop + 2f, maxTagTop)
                 drawRect(
                     color = line.color.copy(alpha = if (isDragging) 0.95f else 0.85f),
                     topLeft = Offset(6f, tagTop),
@@ -1024,37 +1056,39 @@ private fun DrawScope.drawOiFlowPane(
     var flowStarted = false
     var effortStarted = false
 
-    for (i in safeStart..safeEnd) {
-        val b = bars[i]
-        val x = xForIndex(i)
-        b.oiDeltaPercent?.takeIf { it.isFinite() }?.let { oi ->
-            val y = yForOi(oi)
-            val rectTop = min(zeroY, y)
-            val rectH = max(1f, abs(y - zeroY))
-            drawRect(
-                color = if (oi >= 0.0) StudioChartColors.Bull.copy(alpha = 0.55f) else StudioChartColors.Bear.copy(alpha = 0.55f),
-                topLeft = Offset(x - bodyW / 2f, rectTop),
-                size = Size(bodyW, rectH)
-            )
+    clipRect(left = 0f, top = top, right = plotW, bottom = top + height) {
+        for (i in safeStart..safeEnd) {
+            val b = bars[i]
+            val x = xForIndex(i)
+            b.oiDeltaPercent?.takeIf { it.isFinite() }?.let { oi ->
+                val y = yForOi(oi)
+                val rectTop = min(zeroY, y)
+                val rectH = max(1f, abs(y - zeroY))
+                drawRect(
+                    color = if (oi >= 0.0) StudioChartColors.Bull.copy(alpha = 0.55f) else StudioChartColors.Bear.copy(alpha = 0.55f),
+                    topLeft = Offset(x - bodyW / 2f, rectTop),
+                    size = Size(bodyW, rectH)
+                )
+            }
+            val oi20 = b.oiDelta20Pct
+            if (oi20 != null && oi20.isFinite()) {
+                val pt = Offset(x, yForOi(oi20))
+                if (!oi20Started) { oi20Path.moveTo(pt.x, pt.y); oi20Started = true } else oi20Path.lineTo(pt.x, pt.y)
+            } else oi20Started = false
+
+            val fPt = Offset(x, yForFlow(b.ofDeltaPct))
+            if (!flowStarted) { flowPath.moveTo(fPt.x, fPt.y); flowStarted = true } else flowPath.lineTo(fPt.x, fPt.y)
+
+            val eff = b.ofEffortRatio
+            if (eff != null && eff.isFinite()) {
+                val ePt = Offset(x, yForEffort(eff))
+                if (!effortStarted) { effortPath.moveTo(ePt.x, ePt.y); effortStarted = true } else effortPath.lineTo(ePt.x, ePt.y)
+            } else effortStarted = false
         }
-        val oi20 = b.oiDelta20Pct
-        if (oi20 != null && oi20.isFinite()) {
-            val pt = Offset(x, yForOi(oi20))
-            if (!oi20Started) { oi20Path.moveTo(pt.x, pt.y); oi20Started = true } else oi20Path.lineTo(pt.x, pt.y)
-        } else oi20Started = false
-
-        val fPt = Offset(x, yForFlow(b.ofDeltaPct))
-        if (!flowStarted) { flowPath.moveTo(fPt.x, fPt.y); flowStarted = true } else flowPath.lineTo(fPt.x, fPt.y)
-
-        val eff = b.ofEffortRatio
-        if (eff != null && eff.isFinite()) {
-            val ePt = Offset(x, yForEffort(eff))
-            if (!effortStarted) { effortPath.moveTo(ePt.x, ePt.y); effortStarted = true } else effortPath.lineTo(ePt.x, ePt.y)
-        } else effortStarted = false
+        drawPath(oi20Path, StudioChartColors.Sky, style = Stroke(width = 1.6f))
+        drawPath(flowPath, StudioChartColors.Gold, style = Stroke(width = 1.5f))
+        drawPath(effortPath, StudioChartColors.Purple.copy(alpha = 0.8f), style = Stroke(width = 1.1f))
     }
-    drawPath(oi20Path, StudioChartColors.Sky, style = Stroke(width = 1.6f))
-    drawPath(flowPath, StudioChartColors.Gold, style = Stroke(width = 1.5f))
-    drawPath(effortPath, StudioChartColors.Purple.copy(alpha = 0.8f), style = Stroke(width = 1.1f))
 }
 
 private fun DrawScope.drawTsiPane(
@@ -1085,18 +1119,20 @@ private fun DrawScope.drawTsiPane(
 
     val safeStart = max(0, start)
     val safeEnd = min(end, points.lastIndex)
-    var i = safeStart
-    while (i < safeEnd) {
-        val a = points[i]
-        val b = points[i + 1]
-        val col = when {
-            b.tsi >= 80.0 -> StudioChartColors.GreenBright
-            b.tsi >= 60.0 -> StudioChartColors.Lime
-            b.tsi >= 40.0 -> StudioChartColors.Yellow
-            else -> StudioChartColors.Bear
+    clipRect(left = 0f, top = top, right = plotW, bottom = top + height) {
+        var i = safeStart
+        while (i < safeEnd) {
+            val a = points[i]
+            val b = points[i + 1]
+            val col = when {
+                b.tsi >= 80.0 -> StudioChartColors.GreenBright
+                b.tsi >= 60.0 -> StudioChartColors.Lime
+                b.tsi >= 40.0 -> StudioChartColors.Yellow
+                else -> StudioChartColors.Bear
+            }
+            drawLine(col, Offset(xForIndex(i), yForTsi(a.tsi)), Offset(xForIndex(i + 1), yForTsi(b.tsi)), strokeWidth = 2.2f)
+            i++
         }
-        drawLine(col, Offset(xForIndex(i), yForTsi(a.tsi)), Offset(xForIndex(i + 1), yForTsi(b.tsi)), strokeWidth = 2.2f)
-        i++
     }
 }
 
@@ -1131,23 +1167,25 @@ private fun DrawScope.drawRitPane(
     drawLine(StudioChartColors.GreenBright.copy(alpha = 0.45f), Offset(0f, highY), Offset(plotW, highY), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 3f)))
     drawText(textMeasurer.measure(String.format(Locale.US, "%.1f%%", maxV), axisStyle), topLeft = Offset(plotW + 4f, pTop))
 
-    val smaPath = Path()
-    var started = false
-    for (i in safeStart..safeEnd) {
-        val b = points[i]
-        val x = xForIndex(i)
-        val col = if (b.isRising) StudioChartColors.GreenBright else StudioChartColors.Bear
-        drawLine(col.copy(alpha = 0.8f), Offset(x, yForRit(0.0) - 2f), Offset(x, yForRit(b.rawMovePct)), strokeWidth = 2.4f)
-        if (b.isSpike) drawCircle(StudioChartColors.GreenBright, radius = 3.2f, center = Offset(x, yForRit(b.rawMovePct)))
-        else if (b.isDrop) drawCircle(StudioChartColors.Bear, radius = 2.8f, center = Offset(x, yForRit(b.rawMovePct)))
+    clipRect(left = 0f, top = top, right = plotW, bottom = top + height) {
+        val smaPath = Path()
+        var started = false
+        for (i in safeStart..safeEnd) {
+            val b = points[i]
+            val x = xForIndex(i)
+            val col = if (b.isRising) StudioChartColors.GreenBright else StudioChartColors.Bear
+            drawLine(col.copy(alpha = 0.8f), Offset(x, yForRit(0.0) - 2f), Offset(x, yForRit(b.rawMovePct)), strokeWidth = 2.4f)
+            if (b.isSpike) drawCircle(StudioChartColors.GreenBright, radius = 3.2f, center = Offset(x, yForRit(b.rawMovePct)))
+            else if (b.isDrop) drawCircle(StudioChartColors.Bear, radius = 2.8f, center = Offset(x, yForRit(b.rawMovePct)))
 
-        val sma = b.yardstickSma
-        if (sma != null && sma.isFinite()) {
-            val pt = Offset(x, yForRit(sma))
-            if (!started) { smaPath.moveTo(pt.x, pt.y); started = true } else smaPath.lineTo(pt.x, pt.y)
-        } else started = false
+            val sma = b.yardstickSma
+            if (sma != null && sma.isFinite()) {
+                val pt = Offset(x, yForRit(sma))
+                if (!started) { smaPath.moveTo(pt.x, pt.y); started = true } else smaPath.lineTo(pt.x, pt.y)
+            } else started = false
+        }
+        drawPath(smaPath, StudioChartColors.Orange, style = Stroke(width = 1.6f))
     }
-    drawPath(smaPath, StudioChartColors.Orange, style = Stroke(width = 1.6f))
 }
 
 private fun DrawScope.drawMetricLinePane(
@@ -1210,24 +1248,26 @@ private fun DrawScope.drawMetricLinePane(
     drawText(textMeasurer.measure(String.format(Locale.US, "%.2f%s", maxV, unitSuffix), axisStyle), topLeft = Offset(plotW + 4f, pTop))
     drawText(textMeasurer.measure(String.format(Locale.US, "%.2f%s", minV, unitSuffix), axisStyle), topLeft = Offset(plotW + 4f, pTop + pH - 10f))
 
-    var i = safeStart
-    while (i < safeEnd) {
-        val va = valueSelector(bars[i])?.takeIf { it.isFinite() }
-        val vb = valueSelector(bars[i + 1])?.takeIf { it.isFinite() }
-        if (va != null && vb != null) {
-            val col = colorSelector?.invoke(vb) ?: lineColor
-            drawLine(col, Offset(xForIndex(i), yForV(va)), Offset(xForIndex(i + 1), yForV(vb)), strokeWidth = 1.9f)
+    clipRect(left = 0f, top = top, right = plotW, bottom = top + height) {
+        var i = safeStart
+        while (i < safeEnd) {
+            val va = valueSelector(bars[i])?.takeIf { it.isFinite() }
+            val vb = valueSelector(bars[i + 1])?.takeIf { it.isFinite() }
+            if (va != null && vb != null) {
+                val col = colorSelector?.invoke(vb) ?: lineColor
+                drawLine(col, Offset(xForIndex(i), yForV(va)), Offset(xForIndex(i + 1), yForV(vb)), strokeWidth = 1.9f)
+            }
+            i++
         }
-        i++
     }
 }
 
 internal fun formatPriceShort(price: Double, precision: Int): String {
     if (!price.isFinite()) return "--"
     val p = when {
-        abs(price) < 0.01 -> max(precision, 6)
-        abs(price) < 1.0 -> max(precision, 4)
-        else -> precision.coerceIn(1, 4)
+        abs(price) < 0.01 -> precision.coerceIn(6, 8)
+        abs(price) < 1.0 -> precision.coerceIn(4, 8)
+        else -> precision.coerceIn(1, 6)
     }
     return String.format(Locale.US, "%.${p}f", price)
 }

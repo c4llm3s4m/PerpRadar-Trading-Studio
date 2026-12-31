@@ -79,5 +79,30 @@ class TickConflationBufferTest {
         assertNotNull(read)
         assertEquals(123.5, read!!.row.livePrice, 1e-6)
         assertEquals(4000L, read.decisionBarCloseTimeMs)
+
+        val ethSnap = snap.copy(row = ScannerRowState("ETHUSDT", "5m", 3000.0, 2990.0, 1.0, 500_000.0))
+        latest.publish(ethSnap)
+        latest.clearActive()
+        assertEquals(null, latest.readInstant())
+        assertEquals(123.5, latest.readInstantForSymbol("BTCUSDT")!!.row.livePrice, 1e-6)
+        assertEquals(3000.0, latest.readInstantForSymbol("ETHUSDT")!!.row.livePrice, 1e-6)
+        latest.clear()
+        assertEquals(null, latest.readInstantForSymbol("BTCUSDT"))
+    }
+
+    @Test
+    fun conflation_tracksTimeframeResetsCountOnChangeAndClearPending() = runTest(StandardTestDispatcher()) {
+        val buf = TickConflationBuffer(backgroundScope, cadenceMs = 150L)
+        buf.enqueue("BTCUSDT", candle(100.0), isClosed = false, timeframe = "5m")
+        buf.enqueue("BTCUSDT", candle(101.0), isClosed = false, timeframe = "5m")
+        buf.enqueue("BTCUSDT", candle(200.0), isClosed = false, timeframe = "15m")
+        val flushed = buf.flushNow()
+        assertNotNull(flushed)
+        assertEquals("15m", flushed!!.timeframe)
+        assertEquals(0, flushed.droppedIntermediateTicks)
+
+        buf.enqueue("BTCUSDT", candle(300.0), isClosed = false, timeframe = "15m")
+        buf.clearPending()
+        assertEquals(null, buf.flushNow())
     }
 }

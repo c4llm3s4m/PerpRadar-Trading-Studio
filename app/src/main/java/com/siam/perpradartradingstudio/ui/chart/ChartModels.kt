@@ -2,7 +2,9 @@ package com.siam.perpradartradingstudio.ui.chart
 
 import androidx.compose.ui.graphics.Color
 import com.siam.perpradartradingstudio.data.model.KlineCandle
+import com.siam.perpradartradingstudio.data.model.SymbolSession
 import com.siam.perpradartradingstudio.data.model.Timeframe
+import com.siam.perpradartradingstudio.data.network.ConflatedChartTick
 import kotlinx.serialization.Serializable
 import java.util.Locale
 
@@ -109,6 +111,42 @@ fun KlineCandle.toOhlcvCandle(isClosed: Boolean): OhlcvCandle = OhlcvCandle(
     isClosed = isClosed,
     takerBuyBaseVolume = takerBuyBaseVolume
 )
+
+/**
+ * Merges the base indicator bundle candles with the latest conflated WebSocket tick so a
+ * fresher WS bar overlays smoothly while a stale [liveTick] can never revert a fresher
+ * trailing bar from [baseCandles].
+ */
+internal fun mergeChartCandlesWithLiveTick(
+    baseCandles: List<KlineCandle>,
+    liveTick: ConflatedChartTick?
+): List<OhlcvCandle> {
+    if (baseCandles.isEmpty()) return emptyList()
+    val base = baseCandles.mapIndexed { idx, k ->
+        k.toOhlcvCandle(isClosed = idx < baseCandles.lastIndex)
+    }
+    val live = liveTick ?: return base
+    val liveKline = live.candle
+    val liveOhlcv = liveKline.toOhlcvCandle(isClosed = live.isClosed)
+    if (!liveOhlcv.isValid()) return base
+
+    val lastBase = baseCandles.last()
+    return when {
+        liveKline.openTime > lastBase.openTime -> {
+            base.dropLast(1) + base.last().copy(isClosed = true) + liveOhlcv
+        }
+        liveKline.openTime == lastBase.openTime -> {
+            val baseIsFresher = SymbolSession.isCandleFresher(candidate = lastBase, baseline = liveKline)
+            val liveIsFresher = SymbolSession.isCandleFresher(candidate = liveKline, baseline = lastBase)
+            when {
+                baseIsFresher -> base
+                liveIsFresher || live.isClosed -> base.dropLast(1) + liveOhlcv
+                else -> base
+            }
+        }
+        else -> base
+    }
+}
 
 data class CandleGap(
     val afterOpenTimeMs: Long,

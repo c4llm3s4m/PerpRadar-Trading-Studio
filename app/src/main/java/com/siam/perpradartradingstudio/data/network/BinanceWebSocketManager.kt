@@ -157,7 +157,8 @@ class BinanceWebSocketManager(
     private val jitterSupplier: () -> Double = { Random.nextDouble(-0.20, 0.20) }
 ) {
     companion object {
-        const val DEFAULT_WS_URL = "wss://fstream.binance.com/stream"
+        const val DEFAULT_WS_URL = "wss://fstream.binance.com/market/stream"
+        private const val TAG = "BinanceWsManager"
         private const val NORMAL_CLOSURE_CODE = 1000
         const val BASE_RECONNECT_MS = 1_000L
         const val MAX_RECONNECT_MS = 30_000L
@@ -190,6 +191,15 @@ class BinanceWebSocketManager(
             return obj["id"]?.jsonPrimitive?.longOrNull
         }
 
+        fun parseSubscriptionErrorId(payload: String): Long? {
+            val trimmed = payload.trim()
+            if (!trimmed.startsWith("{")) return null
+            val obj = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return null
+            val id = obj["id"]?.jsonPrimitive?.longOrNull ?: return null
+            val hasError = obj.containsKey("error") || (obj.containsKey("code") && obj.containsKey("msg"))
+            return if (hasError) id else null
+        }
+
         fun parseStreamEvent(payload: String): WsStreamEvent? {
             val trimmed = payload.trim()
             if (!trimmed.startsWith("{")) return null
@@ -208,7 +218,14 @@ class BinanceWebSocketManager(
                     val close = k.close.toDoubleOrNull() ?: return null
                     val high = k.high.toDoubleOrNull() ?: return null
                     val low = k.low.toDoubleOrNull() ?: return null
-                    if (close <= 0.0) return null
+                    if (k.openTime <= 0L ||
+                        !open.isFinite() || open <= 0.0 ||
+                        !close.isFinite() || close <= 0.0 ||
+                        !high.isFinite() || !low.isFinite() ||
+                        low <= 0.0 || high < low
+                    ) {
+                        return null
+                    }
                     WsStreamEvent.Kline(
                         LiveKlineTick(
                             symbol = k.symbol.uppercase(Locale.US),
@@ -282,7 +299,7 @@ class BinanceWebSocketManager(
     }
 
     private val client: OkHttpClient = okHttpClient ?: OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -306,10 +323,13 @@ class BinanceWebSocketManager(
     private var reconnectJob: Job? = null
     private var watchdogJob: Job? = null
     private var connectedAtMs: Long = 0L
+    private var connectStartedAtMs: Long = 0L
     private var lastAnyMessageMs: Long = 0L
     private var pendingSubscribeAckId: Long? = null
+    private var pendingSubscribeSentAtMs: Long = 0L
     private var subscribedStreams: Set<String> = emptySet()
     private var desiredStreams: Set<String> = emptySet()
+    @Volatile
     private var activeSymbol: String = "BTCUSDT"
     private var activeTimeframe: String = "5m"
     private var reconnectAttempt: Int = 0
@@ -323,31 +343,48 @@ class BinanceWebSocketManager(
     fun start(symbol: String, timeframe: String) {
         val normSymbol = symbol.trim().uppercase(Locale.US)
         val normTf = timeframe.trim().lowercase(Locale.US)
+        val failedSocket: WebSocket?
+        val shouldConnect: Boolean
         synchronized(lock) {
+            val marketChanged = isIdle || activeSymbol != normSymbol || activeTimeframe != normTf
             activeSymbol = normSymbol
             activeTimeframe = normTf
+            if (marketChanged) {
+                lastSymbolActivityMs[normSymbol] = clockMs()
+            }
             desiredStreams = buildStreamsFor(normSymbol, normTf)
             if (!isIdle) {
-                resubscribeIfConnectedLocked()
-                return
+                failedSocket = resubscribeIfConnectedLocked()
+                shouldConnect = false
+            } else {
+                isIdle = false
+                reconnectAttempt = 0
+                failedSocket = null
+                shouldConnect = true
             }
-            isIdle = false
-            reconnectAttempt = 0
         }
-        startWatchdog()
-        connectInternal()
+        failedSocket?.cancel()
+        if (shouldConnect) {
+            startWatchdog()
+            connectInternal()
+        }
     }
 
     fun updateSubscription(symbol: String, timeframe: String) {
         val normSymbol = symbol.trim().uppercase(Locale.US)
         val normTf = timeframe.trim().lowercase(Locale.US)
+        val failedSocket: WebSocket?
         synchronized(lock) {
+            val marketChanged = activeSymbol != normSymbol || activeTimeframe != normTf
             activeSymbol = normSymbol
             activeTimeframe = normTf
+            if (marketChanged) {
+                lastSymbolActivityMs[normSymbol] = clockMs()
+            }
             desiredStreams = buildStreamsFor(normSymbol, normTf)
-            if (isIdle) return
-            resubscribeIfConnectedLocked()
+            failedSocket = if (isIdle) null else resubscribeIfConnectedLocked()
         }
+        failedSocket?.cancel()
     }
 
     fun stop() {
@@ -355,9 +392,12 @@ class BinanceWebSocketManager(
         synchronized(lock) {
             isIdle = true
             pendingSubscribeAckId = null
+            pendingSubscribeSentAtMs = 0L
             subscribedStreams = emptySet()
             connectedAtMs = 0L
+            connectStartedAtMs = 0L
             lastAnyMessageMs = 0L
+            lastSymbolActivityMs.clear()
             reconnectJob?.cancel()
             reconnectJob = null
             watchdogJob?.cancel()
@@ -396,48 +436,74 @@ class BinanceWebSocketManager(
             if (isIdle) return
             val sock = activeSocket ?: return
             val now = clockMs()
-            val uptimeExceeded = connectedAtMs > 0L && (now - connectedAtMs) >= MAX_UPTIME_MS
-            val lastActive = lastSymbolActivityMs[activeSymbol] ?: lastAnyMessageMs
-            val silentExceeded = lastActive > 0L && (now - lastActive) >= SILENCE_TIMEOUT_MS
-            if (!uptimeExceeded && !silentExceeded) return
+            if (connectedAtMs == 0L) {
+                if (connectStartedAtMs <= 0L || (now - connectStartedAtMs) < SILENCE_TIMEOUT_MS) return
+            } else {
+                val uptimeExceeded = (now - connectedAtMs) >= MAX_UPTIME_MS
+                val lastActive = lastSymbolActivityMs[activeSymbol] ?: lastAnyMessageMs
+                val silentExceeded = lastActive > 0L && (now - lastActive) >= SILENCE_TIMEOUT_MS
+                val subAckTimedOut = pendingSubscribeAckId != null &&
+                    pendingSubscribeSentAtMs > 0L &&
+                    (now - pendingSubscribeSentAtMs) >= SILENCE_TIMEOUT_MS
+                if (!uptimeExceeded && !silentExceeded && !subAckTimedOut) return
+            }
 
-            socketToRecycle = sock
-            activeSocket = null
-            pendingSubscribeAckId = null
-            subscribedStreams = emptySet()
-            connectedAtMs = 0L
-            scheduleReconnectLocked()
+            socketToRecycle = detachSocketAndScheduleReconnectLocked(sock)
         }
         socketToRecycle?.cancel()
     }
 
-    private fun resubscribeIfConnectedLocked() {
-        val sock = activeSocket ?: return
+    private fun detachSocketAndScheduleReconnectLocked(sock: WebSocket): WebSocket {
+        activeSocket = null
+        pendingSubscribeAckId = null
+        pendingSubscribeSentAtMs = 0L
+        subscribedStreams = emptySet()
+        connectedAtMs = 0L
+        connectStartedAtMs = 0L
+        lastAnyMessageMs = 0L
+        lastSymbolActivityMs.clear()
+        scheduleReconnectLocked()
+        return sock
+    }
+
+    private fun resubscribeIfConnectedLocked(): WebSocket? {
+        val sock = activeSocket ?: return null
         if (_connectionState.value != WsConnectionState.CONNECTED &&
             _connectionState.value != WsConnectionState.SUBSCRIBING
         ) {
-            return
+            return null
         }
         val toRemove = subscribedStreams - desiredStreams
         val toAdd = desiredStreams - subscribedStreams
+        if (toRemove.isEmpty() && toAdd.isEmpty()) return null
         if (toRemove.isNotEmpty()) {
             val unsubId = requestIdGen.getAndIncrement()
             val params = toRemove.joinToString(",") { "\"$it\"" }
-            sock.send("""{"method":"UNSUBSCRIBE","params":[$params],"id":$unsubId}""")
+            if (!sock.send("""{"method":"UNSUBSCRIBE","params":[$params],"id":$unsubId}""")) {
+                return detachSocketAndScheduleReconnectLocked(sock)
+            }
+            subscribedStreams = subscribedStreams - toRemove
         }
         if (toAdd.isNotEmpty()) {
-            sendSubscribeLocked(sock, toAdd)
+            if (!sendSubscribeLocked(sock, toAdd)) {
+                return detachSocketAndScheduleReconnectLocked(sock)
+            }
         }
+        return null
     }
 
-    private fun sendSubscribeLocked(sock: WebSocket, streams: Set<String>) {
-        if (streams.isEmpty()) return
+    private fun sendSubscribeLocked(sock: WebSocket, streams: Set<String>): Boolean {
+        if (streams.isEmpty()) return true
         val id = requestIdGen.getAndIncrement()
-        pendingSubscribeAckId = id
         val params = streams.joinToString(",") { "\"$it\"" }
+        if (!sock.send("""{"method":"SUBSCRIBE","params":[$params],"id":$id}""")) {
+            return false
+        }
+        pendingSubscribeAckId = id
+        pendingSubscribeSentAtMs = clockMs()
         _connectionState.value = WsConnectionState.SUBSCRIBING
-        sock.send("""{"method":"SUBSCRIBE","params":[$params],"id":$id}""")
         subscribedStreams = subscribedStreams + streams
+        return true
     }
 
     private fun connectInternal() {
@@ -447,7 +513,12 @@ class BinanceWebSocketManager(
             activeSocket?.cancel()
             activeSocket = null
             pendingSubscribeAckId = null
+            pendingSubscribeSentAtMs = 0L
             subscribedStreams = emptySet()
+            connectedAtMs = 0L
+            connectStartedAtMs = clockMs()
+            lastAnyMessageMs = 0L
+            lastSymbolActivityMs.clear()
             _connectionState.value = if (reconnectAttempt == 0) {
                 WsConnectionState.CONNECTING
             } else {
@@ -456,6 +527,7 @@ class BinanceWebSocketManager(
 
             activeSocket = client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    var failedSocket: WebSocket? = null
                     synchronized(lock) {
                         if (isIdle || activeSocket !== webSocket) {
                             webSocket.close(NORMAL_CLOSURE_CODE, "Stale or idle socket")
@@ -466,12 +538,16 @@ class BinanceWebSocketManager(
                         lastAnyMessageMs = now
                         lastSymbolActivityMs[activeSymbol] = now
                         // Do NOT reset reconnectAttempt here — wait for subscription ACK per Spec §2!
-                        sendSubscribeLocked(webSocket, desiredStreams)
+                        if (!sendSubscribeLocked(webSocket, desiredStreams)) {
+                            failedSocket = detachSocketAndScheduleReconnectLocked(webSocket)
+                        }
                     }
+                    failedSocket?.cancel()
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val ackMatched: Boolean
+                    var failedSocket: WebSocket? = null
                     synchronized(lock) {
                         if (isIdle || activeSocket !== webSocket) return
                         lastAnyMessageMs = clockMs()
@@ -479,9 +555,20 @@ class BinanceWebSocketManager(
                         ackMatched = ackId != null && ackId == pendingSubscribeAckId
                         if (ackMatched) {
                             pendingSubscribeAckId = null
+                            pendingSubscribeSentAtMs = 0L
                             reconnectAttempt = 0
                             _connectionState.value = WsConnectionState.CONNECTED
+                        } else {
+                            val errId = parseSubscriptionErrorId(text)
+                            if (errId != null && errId == pendingSubscribeAckId) {
+                                runCatching { android.util.Log.w(TAG, "Binance WS subscribe error for id=$errId: $text") }
+                                failedSocket = detachSocketAndScheduleReconnectLocked(webSocket)
+                            }
                         }
+                    }
+                    if (failedSocket != null) {
+                        failedSocket.cancel()
+                        return
                     }
                     if (ackMatched) return
 
@@ -524,6 +611,9 @@ class BinanceWebSocketManager(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    runCatching {
+                        android.util.Log.w(TAG, "WebSocket failure (code=${response?.code}): ${t.javaClass.simpleName}: ${t.message}")
+                    }
                     handleDisconnect(webSocket)
                 }
             })
@@ -538,11 +628,7 @@ class BinanceWebSocketManager(
                 }
                 return
             }
-            activeSocket = null
-            pendingSubscribeAckId = null
-            subscribedStreams = emptySet()
-            connectedAtMs = 0L
-            scheduleReconnectLocked()
+            detachSocketAndScheduleReconnectLocked(webSocket)
         }
     }
 

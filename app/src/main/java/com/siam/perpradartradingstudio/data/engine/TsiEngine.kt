@@ -13,10 +13,17 @@ import kotlin.math.min
  */
 object TsiEngine {
 
+    /**
+     * Binance futures data timestamps sit on the bar boundary (`closeTime + 1ms`, e.g.
+     * `10:05:00.000` vs candle close `10:04:59.999`). Tolerate up to 1s so aligned bars never shift back.
+     */
+    const val BOUNDARY_TOLERANCE_MS = 1_000L
+
     fun evaluate(
         candles: List<KlineCandle>,
         openInterestHist: List<OpenInterestHistResponse>,
-        settings: IndicatorSettings = IndicatorSettings()
+        settings: IndicatorSettings = IndicatorSettings(),
+        timeframe: String = "5m"
     ): List<TsiPoint> {
         if (candles.isEmpty()) return emptyList()
 
@@ -36,19 +43,22 @@ object TsiEngine {
         val atr14 = WilderDmi.atr(candles, 14)
 
         // 3. OI Delta Metrics (50% Combined Weight) — aligned as-of backward
-        val sortedOi = openInterestHist
-            .filter { it.timestamp > 0L && it.oiContractsDouble > 0.0 }
-            .sortedBy { it.timestamp }
-        val alignedOi = alignSeriesBackward(candles, sortedOi) { it.oiContractsDouble }
+        // Skip forward-filling 5m OI deltas onto 1m bars to prevent 0/0/0/0/100 spikes.
         val upperBars = MutableList(candles.size) { 0.0 }
         val lowerBars = MutableList(candles.size) { 0.0 }
-        for (i in 1 until candles.size) {
-            val curr = alignedOi[i]
-            val prev = alignedOi[i - 1]
-            if (curr != null && prev != null) {
-                val delta = curr - prev
-                if (delta > 0.0) upperBars[i] = delta
-                else if (delta < 0.0) lowerBars[i] = abs(delta)
+        if (!timeframe.equals("1m", ignoreCase = true)) {
+            val sortedOi = openInterestHist
+                .filter { it.timestamp > 0L && it.oiContractsDouble > 0.0 }
+                .sortedBy { it.timestamp }
+            val alignedOi = alignSeriesBackward(candles, sortedOi) { it.oiContractsDouble }
+            for (i in 1 until candles.size) {
+                val curr = alignedOi[i]
+                val prev = alignedOi[i - 1]
+                if (curr != null && prev != null) {
+                    val delta = curr - prev
+                    if (delta > 0.0) upperBars[i] = delta
+                    else if (delta < 0.0) lowerBars[i] = abs(delta)
+                }
             }
         }
         val upperSma = WilderDmi.sma(upperBars, oiLookback)
@@ -145,7 +155,7 @@ object TsiEngine {
         var ptr = 0
         var lastVal: Double? = null
         for (c in candles) {
-            while (ptr < sortedItems.size && timestampSelector(sortedItems[ptr]) <= c.closeTime) {
+            while (ptr < sortedItems.size && timestampSelector(sortedItems[ptr]) <= c.closeTime + BOUNDARY_TOLERANCE_MS) {
                 lastVal = valueSelector(sortedItems[ptr])
                 ptr++
             }

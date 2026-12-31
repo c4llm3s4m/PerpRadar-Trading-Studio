@@ -33,7 +33,7 @@ object BarAlignedTelemetrySeriesBuilder {
         val sortedCandles = candles.sortedBy { it.openTime }
         val ravv = RavvEngine.evaluate(sortedCandles, settings)
         val rawIntensity = RawIntensityEngine.evaluate(sortedCandles, settings)
-        val tsi = TsiEngine.evaluate(sortedCandles, openInterestHist, settings)
+        val tsi = TsiEngine.evaluate(sortedCandles, openInterestHist, settings, timeframe = timeframe)
 
         val sortedOi = openInterestHist.filter { it.timestamp > 0L && it.oiContractsDouble > 0.0 }.sortedBy { it.timestamp }
         val sortedTop = topTraderPosition.filter { it.timestamp > 0L }.sortedBy { it.timestamp }
@@ -83,17 +83,24 @@ object BarAlignedTelemetrySeriesBuilder {
             val isDeadMarket = valtVolScale < 1.0
 
             val gLs = globalLsAtBar[i]
-            val crowdingScore = if (gLs != null || premiumIndex != null) {
-                val fundingPts = (abs(fundingPct) / 0.05 * 35.0).toInt().coerceIn(0, 40)
-                val basisPts = (abs(basisPct) / 0.25 * 20.0).toInt().coerceIn(0, 25)
+            val isLastBar = i == sortedCandles.lastIndex
+            val crowdingScore = if (isLastBar && (gLs != null || premiumIndex != null)) {
+                val fundingPts = if (premiumIndex != null) {
+                    (abs(fundingPct) / 0.05 * 35.0).toInt().coerceIn(0, 40)
+                } else 0
+                val basisPts = if (premiumIndex != null) {
+                    (abs(basisPct) / 0.25 * 20.0).toInt().coerceIn(0, 25)
+                } else 0
                 val skewPts = if (gLs != null) {
                     (abs(gLs - 1.0) * 35.0).toInt().coerceIn(0, 35)
                 } else 0
                 (fundingPts + basisPts + skewPts).coerceIn(0, 100)
+            } else if (!isLastBar && gLs != null) {
+                (abs(gLs - 1.0) * 35.0).toInt().coerceIn(0, 35)
             } else null
 
             val inferredStage = when {
-                i == sortedCandles.lastIndex -> latestConfirmedStage
+                isLastBar -> latestConfirmedStage
                 isDeadMarket -> "RANGEBOUND / ROTATION"
                 oiDeltaPct != null && oiDeltaPct > 0.25 && c.priceChangePct > 0.15 -> "EARLY BULL"
                 oiDeltaPct != null && oiDeltaPct > 0.25 && c.priceChangePct < -0.15 -> "EARLY / ESTABLISHED BEAR"
@@ -112,14 +119,14 @@ object BarAlignedTelemetrySeriesBuilder {
                     ofDeltaPct = ofDeltaPct,
                     ofEffortRatio = ofEffortRatio,
                     smpeCapitalRatio = smpeRatio,
-                    oiFundingRatePct = if (premiumIndex != null) fundingPct else null,
-                    oiMarkIndexBasisPct = if (premiumIndex != null) basisPct else null,
+                    oiFundingRatePct = if (isLastBar && premiumIndex != null) fundingPct else null,
+                    oiMarkIndexBasisPct = if (isLastBar && premiumIndex != null) basisPct else null,
                     valtVolScaleFactor = valtVolScale,
                     crowdingRiskScore = crowdingScore,
                     ofActiveRegime = ofRegime,
                     confirmedStage = inferredStage,
                     valtIsDeadMarket = isDeadMarket,
-                    isChoppy = if (i == sortedCandles.lastIndex) latestIsChoppy else (crowdingScore != null && crowdingScore in 40..60 && isDeadMarket)
+                    isChoppy = if (isLastBar) latestIsChoppy else (crowdingScore != null && crowdingScore in 40..60 && isDeadMarket)
                 )
             )
         }

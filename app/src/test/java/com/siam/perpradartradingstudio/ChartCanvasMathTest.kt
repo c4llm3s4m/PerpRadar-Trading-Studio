@@ -1,13 +1,18 @@
 package com.siam.perpradartradingstudio
 
+import com.siam.perpradartradingstudio.data.model.KlineCandle
+import com.siam.perpradartradingstudio.data.network.ConflatedChartTick
 import com.siam.perpradartradingstudio.ui.chart.CandleWindowMerger
 import com.siam.perpradartradingstudio.ui.chart.ChartCrosshairMath
 import com.siam.perpradartradingstudio.ui.chart.ChartTimeframe
 import com.siam.perpradartradingstudio.ui.chart.OhlcvCandle
 import com.siam.perpradartradingstudio.ui.chart.formatCandleCountdown
+import com.siam.perpradartradingstudio.ui.chart.formatPriceShort
+import com.siam.perpradartradingstudio.ui.chart.mergeChartCandlesWithLiveTick
 import com.siam.perpradartradingstudio.ui.chart.parseColorHexToArgb
 import com.siam.perpradartradingstudio.ui.chart.sanitizeColorHex
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -138,5 +143,94 @@ class ChartCanvasMathTest {
         assertEquals(1, merged.gaps.size)
         assertEquals(1, merged.gaps.first().missingBars)
         assertTrue(merged.formingCandle?.openTimeMs == b2.openTimeMs)
+    }
+
+    @Test
+    fun formatPriceShort_supportsUpToSixDecimalsForPricesAtOrAboveOne() {
+        assertEquals("5.01405", formatPriceShort(5.01405, 5))
+        assertEquals("1.234567", formatPriceShort(1.234567, 6))
+        assertEquals("1.234568", formatPriceShort(1.2345678, 8))
+        assertEquals("51163.2", formatPriceShort(51163.2, 1))
+        assertEquals("100.0", formatPriceShort(100.0, 0))
+        assertEquals("0.12345", formatPriceShort(0.12345, 5))
+        assertEquals("0.001234", formatPriceShort(0.001234, 4))
+        assertEquals("0.0039422", formatPriceShort(0.0039422, 7))
+        assertEquals("0.00001234", formatPriceShort(0.00001234, 8))
+        assertEquals("0.00001235", formatPriceShort(0.000012345, 12))
+        assertEquals("--", formatPriceShort(Double.NaN, 5))
+        assertEquals("--", formatPriceShort(Double.POSITIVE_INFINITY, 5))
+    }
+
+    @Test
+    fun mergeChartCandlesWithLiveTick_preventsStaleTickRegressionAndHandlesRollover() {
+        fun kline(idx: Int, close: Double, trades: Long, volume: Double): KlineCandle {
+            val openMs = 1_700_000_000_000L + idx * 300_000L
+            return KlineCandle(
+                openTime = openMs,
+                open = 5.0,
+                high = maxOf(5.0, close),
+                low = minOf(5.0, close),
+                close = close,
+                volume = volume,
+                closeTime = openMs + 299_999L,
+                quoteVolume = volume * close,
+                trades = trades,
+                takerBuyBaseVolume = volume * 0.5,
+                takerBuyQuoteVolume = volume * close * 0.5
+            )
+        }
+
+        val base = listOf(kline(0, 5.00, 100L, 1000.0), kline(1, 5.01405, 50L, 500.0))
+
+        // Fresher live tick on same bar replaces trailing bar
+        val fresherTick = ConflatedChartTick(
+            symbol = "MAGMAUSDT",
+            candle = kline(1, 5.02111, 65L, 650.0),
+            isClosed = false,
+            livePrice = 5.02111,
+            emittedAtMs = 1_700_000_400_000L,
+            droppedIntermediateTicks = 0,
+            timeframe = "5m"
+        )
+        val withFresher = mergeChartCandlesWithLiveTick(base, fresherTick)
+        assertEquals(2, withFresher.size)
+        assertEquals(5.02111, withFresher.last().close, 1e-6)
+        assertFalse(withFresher.last().isClosed)
+
+        // Stale live tick (fewer trades/volume than REST base) must NOT revert fresher base candle
+        val staleTick = ConflatedChartTick(
+            symbol = "MAGMAUSDT",
+            candle = kline(1, 5.00500, 20L, 200.0),
+            isClosed = false,
+            livePrice = 5.00500,
+            emittedAtMs = 1_700_000_350_000L,
+            droppedIntermediateTicks = 0,
+            timeframe = "5m"
+        )
+        val withStale = mergeChartCandlesWithLiveTick(base, staleTick)
+        assertEquals(2, withStale.size)
+        assertEquals(5.01405, withStale.last().close, 1e-6)
+
+        // Older openTime live tick is ignored
+        val olderBarTick = fresherTick.copy(candle = kline(0, 4.99, 200L, 2000.0))
+        val withOlderBar = mergeChartCandlesWithLiveTick(base, olderBarTick)
+        assertEquals(2, withOlderBar.size)
+        assertEquals(5.01405, withOlderBar.last().close, 1e-6)
+
+        // Newer openTime live tick (bar rollover) marks previous bar closed and appends new bar
+        val nextBarTick = fresherTick.copy(candle = kline(2, 5.03000, 3L, 25.0), isClosed = false)
+        val withRollover = mergeChartCandlesWithLiveTick(base, nextBarTick)
+        assertEquals(3, withRollover.size)
+        assertTrue(withRollover[1].isClosed)
+        assertFalse(withRollover[2].isClosed)
+        assertEquals(5.03000, withRollover[2].close, 1e-6)
+
+        // Same trades/volume with isClosed=true marks trailing bar closed
+        val closedSameBarTick = fresherTick.copy(candle = kline(1, 5.01405, 50L, 500.0), isClosed = true)
+        val withClosed = mergeChartCandlesWithLiveTick(base, closedSameBarTick)
+        assertTrue(withClosed.last().isClosed)
+
+        // Empty base stays empty
+        assertTrue(mergeChartCandlesWithLiveTick(emptyList(), fresherTick).isEmpty())
     }
 }

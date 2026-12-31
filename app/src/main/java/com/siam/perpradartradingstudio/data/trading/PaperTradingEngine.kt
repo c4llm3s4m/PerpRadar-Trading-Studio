@@ -155,11 +155,7 @@ class PaperTradingEngine(
         synchronized(lock) {
             val snap = _account.value
             val notional = marginUsd * safeLev
-            val entryFee = if (orderType == OrderType.MARKET) {
-                notional * (PaperPosition.DEFAULT_TAKER_FEE_RATE_PCT / 100.0)
-            } else {
-                0.0
-            }
+            val entryFee = notional * (PaperPosition.DEFAULT_TAKER_FEE_RATE_PCT / 100.0)
             if (marginUsd + entryFee > snap.freeEquityUsd + 1e-6) {
                 return OrderActionResult.Rejected("Insufficient free margin")
             }
@@ -178,12 +174,14 @@ class PaperTradingEngine(
                     entryTag = entryTag,
                     note = note.trim(),
                     placedAtMs = now,
-                    decisionBarCloseTimeMs = decisionBarCloseTimeMs
+                    decisionBarCloseTimeMs = decisionBarCloseTimeMs,
+                    reservedFeeUsd = entryFee
                 )
-                val updated = snap.copy(
-                    freeEquityUsd = (snap.freeEquityUsd - marginUsd).coerceAtLeast(0.0),
-                    lockedMarginUsd = snap.lockedMarginUsd + marginUsd,
-                    pendingOrders = snap.pendingOrders + order
+                val updated = recomputeTotalsLocked(
+                    snap.copy(
+                        freeEquityUsd = (snap.freeEquityUsd - marginUsd - entryFee).coerceAtLeast(0.0),
+                        pendingOrders = snap.pendingOrders + order
+                    )
                 )
                 commitLocked(updated)
                 placed = order
@@ -222,6 +220,7 @@ class PaperTradingEngine(
                 val updated = recomputeTotalsLocked(
                     snap.copy(
                         freeEquityUsd = (snap.freeEquityUsd - marginUsd - entryFee).coerceAtLeast(0.0),
+                        realizedNetPnlUsd = snap.realizedNetPnlUsd - entryFee,
                         totalFeesPaidUsd = snap.totalFeesPaidUsd + entryFee,
                         openPositions = snap.openPositions + pos
                     )
@@ -245,7 +244,7 @@ class PaperTradingEngine(
             val target = snap.pendingOrders.firstOrNull { it.id == orderId } ?: return false
             val updated = recomputeTotalsLocked(
                 snap.copy(
-                    freeEquityUsd = snap.freeEquityUsd + target.marginUsd,
+                    freeEquityUsd = snap.freeEquityUsd + target.marginUsd + target.reservedFeeUsd,
                     pendingOrders = snap.pendingOrders.filterNot { it.id == orderId }
                 )
             )
@@ -260,20 +259,36 @@ class PaperTradingEngine(
             val idx = snap.openPositions.indexOfFirst { it.id == positionId }
             if (idx < 0) return false
             val pos = snap.openPositions[idx]
-            val validSl = newStopLoss?.takeIf { it.isFinite() && it > 0.0 }?.let { sl ->
-                if (pos.side == OrderSide.LONG && sl < pos.currentPrice) sl
-                else if (pos.side == OrderSide.SHORT && sl > pos.currentPrice) sl
-                else pos.stopLossPrice
+            var rejectedInvalid = false
+            val nextSl = if (newStopLoss == null) {
+                null
+            } else if (newStopLoss.isFinite() && newStopLoss > 0.0 &&
+                ((pos.side == OrderSide.LONG && newStopLoss < pos.currentPrice) ||
+                    (pos.side == OrderSide.SHORT && newStopLoss > pos.currentPrice))
+            ) {
+                newStopLoss
+            } else {
+                rejectedInvalid = true
+                pos.stopLossPrice
             }
-            val validTp = newTakeProfit?.takeIf { it.isFinite() && it > 0.0 }?.let { tp ->
-                if (pos.side == OrderSide.LONG && tp > pos.currentPrice) tp
-                else if (pos.side == OrderSide.SHORT && tp < pos.currentPrice) tp
-                else pos.takeProfitPrice
+            val nextTp = if (newTakeProfit == null) {
+                null
+            } else if (newTakeProfit.isFinite() && newTakeProfit > 0.0 &&
+                ((pos.side == OrderSide.LONG && newTakeProfit > pos.currentPrice) ||
+                    (pos.side == OrderSide.SHORT && newTakeProfit < pos.currentPrice))
+            ) {
+                newTakeProfit
+            } else {
+                rejectedInvalid = true
+                pos.takeProfitPrice
+            }
+            if (rejectedInvalid && nextSl == pos.stopLossPrice && nextTp == pos.takeProfitPrice) {
+                return false
             }
             val updatedList = snap.openPositions.toMutableList()
             updatedList[idx] = pos.copy(
-                stopLossPrice = if (newStopLoss == null) null else validSl,
-                takeProfitPrice = if (newTakeProfit == null) null else validTp
+                stopLossPrice = nextSl,
+                takeProfitPrice = nextTp
             )
             commitLocked(snap.copy(openPositions = updatedList))
             return true
@@ -325,6 +340,7 @@ class PaperTradingEngine(
 
             // Credit free equity with returned margin + grossSlice - exitFeeSlice (entryFee was already debited on open)
             val equityCredit = (closeMargin + grossSlice - exitFeeSlice).coerceAtLeast(0.0)
+            val realizedDelta = equityCredit - closeMargin
             val nextGrossTotal = pos.realizedGrossPnlUsd + grossSlice
             val nextExitFeeTotal = pos.exitFeeUsd + exitFeeSlice
             val nextNetTotal = (nextGrossTotal - pos.entryFeeUsd - nextExitFeeTotal - pos.fundingPaidUsd)
@@ -359,7 +375,7 @@ class PaperTradingEngine(
                 val updated = recomputeTotalsLocked(
                     snap.copy(
                         freeEquityUsd = snap.freeEquityUsd + equityCredit,
-                        realizedNetPnlUsd = snap.realizedNetPnlUsd + (grossSlice - exitFeeSlice - entryFeeSlice),
+                        realizedNetPnlUsd = snap.realizedNetPnlUsd + realizedDelta,
                         totalFeesPaidUsd = snap.totalFeesPaidUsd + exitFeeSlice,
                         openPositions = snap.openPositions.filterNot { it.id == positionId },
                         closedPositions = listOf(finalized) + snap.closedPositions
@@ -373,7 +389,9 @@ class PaperTradingEngine(
                 val remainQty = (pos.remainingQuantity - closeQty).coerceAtLeast(0.0)
                 val remGross = computeGrossPnlUsd(pos.side, pos.entryPrice, exitPrice, remainQty)
                 val remEstExitFee = remainNotional * (pos.takerFeeRatePct / 100.0)
-                val remEntryFee = pos.entryFeeUsd * (remainMargin / pos.initialMarginUsd.coerceAtLeast(1e-6))
+                val remFrac = remainMargin / pos.initialMarginUsd.coerceAtLeast(1e-6)
+                val remEntryFee = pos.entryFeeUsd * remFrac
+                val remFunding = pos.fundingPaidUsd * remFrac
                 val updatedPos = pos.copy(
                     remainingMarginUsd = remainMargin,
                     remainingNotionalUsd = remainNotional,
@@ -383,7 +401,7 @@ class PaperTradingEngine(
                     mfePct = newMfe,
                     maePct = newMae,
                     grossUnrealizedPnlUsd = remGross,
-                    netUnrealizedPnlUsd = remGross - remEntryFee - remEstExitFee,
+                    netUnrealizedPnlUsd = remGross - remEntryFee - remEstExitFee - remFunding,
                     unrealizedPnlPct = returnPct,
                     realizedGrossPnlUsd = nextGrossTotal,
                     realizedNetPnlUsd = nextNetTotal,
@@ -393,7 +411,7 @@ class PaperTradingEngine(
                 val updated = recomputeTotalsLocked(
                     snap.copy(
                         freeEquityUsd = snap.freeEquityUsd + equityCredit,
-                        realizedNetPnlUsd = snap.realizedNetPnlUsd + (grossSlice - exitFeeSlice - entryFeeSlice),
+                        realizedNetPnlUsd = snap.realizedNetPnlUsd + realizedDelta,
                         totalFeesPaidUsd = snap.totalFeesPaidUsd + exitFeeSlice,
                         openPositions = snap.openPositions.map { if (it.id == positionId) updatedPos else it }
                     )
@@ -420,7 +438,8 @@ class PaperTradingEngine(
         symbol: String,
         markPrice: Double,
         fundingRate: Double? = null,
-        nextFundingTimeMs: Long? = null
+        nextFundingTimeMs: Long? = null,
+        latestClosedBarCloseTimeMs: Long? = null
     ) {
         if (!markPrice.isFinite() || markPrice <= 0.0) return
         val normSym = symbol.uppercase()
@@ -438,6 +457,7 @@ class PaperTradingEngine(
             val stillPending = ArrayList<PendingLimitOrder>(snap.pendingOrders.size)
             val newPositions = ArrayList<PaperPosition>()
             var feeDelta = 0.0
+            var realizedDeltaTotal = 0.0
             var freeEq = snap.freeEquityUsd
             for (ord in snap.pendingOrders) {
                 if (ord.symbol != normSym) {
@@ -452,7 +472,15 @@ class PaperTradingEngine(
                 }
                 val fillPrice = ord.limitPrice
                 val notional = ord.marginUsd * ord.leverage
-                val entryFee = notional * (PaperPosition.DEFAULT_TAKER_FEE_RATE_PCT / 100.0)
+                val expectedFee = notional * (PaperPosition.DEFAULT_TAKER_FEE_RATE_PCT / 100.0)
+                val fillEntryFee = if (ord.reservedFeeUsd > 0.0) {
+                    ord.reservedFeeUsd
+                } else {
+                    val oldFree = freeEq
+                    freeEq = (freeEq - expectedFee).coerceAtLeast(0.0)
+                    oldFree - freeEq
+                }
+                val fillDecisionBarCloseMs = latestClosedBarCloseTimeMs?.takeIf { it > 0L } ?: ord.decisionBarCloseTimeMs
                 val qty = notional / fillPrice
                 val pos = PaperPosition(
                     id = "pos_${UUID.randomUUID().toString().take(8)}",
@@ -472,17 +500,17 @@ class PaperTradingEngine(
                     stopLossPrice = ord.stopLossPrice,
                     takeProfitPrice = ord.takeProfitPrice,
                     liquidationPrice = computeLiquidationPrice(ord.side, fillPrice, ord.leverage),
-                    entryFeeUsd = entryFee,
+                    entryFeeUsd = fillEntryFee,
                     lastFundingSettledAtMs = now,
                     scheduledFundingTimeMs = nextFundingTimeMs?.takeIf { it > now },
                     entryTag = ord.entryTag,
                     note = ord.note,
-                    decisionBarCloseTimeMs = ord.decisionBarCloseTimeMs,
+                    decisionBarCloseTimeMs = fillDecisionBarCloseMs,
                     entryExecutionTimeMs = now,
-                    intraBarDeltaMs = (now - ord.decisionBarCloseTimeMs).coerceAtLeast(0L)
+                    intraBarDeltaMs = (now - fillDecisionBarCloseMs).coerceAtLeast(0L)
                 )
-                feeDelta += entryFee
-                freeEq = (freeEq - entryFee).coerceAtLeast(0.0)
+                feeDelta += fillEntryFee
+                realizedDeltaTotal -= fillEntryFee
                 newPositions.add(pos)
                 openedNow.add(pos)
             }
@@ -497,32 +525,53 @@ class PaperTradingEngine(
                 }
 
                 var pos = rawPos
-                // Funding settlement check (8h interval)
+                // Funding settlement check (8h interval, handles Binance rolled nextFundingTimeMs)
                 val lastSettled = pos.lastFundingSettledAtMs.coerceAtLeast(pos.entryExecutionTimeMs)
-                val dueByNext = nextFundingTimeMs != null && nextFundingTimeMs > 0L && now >= nextFundingTimeMs && lastSettled < nextFundingTimeMs
-                val dueByInterval = nextFundingTimeMs == null && (now / PaperPosition.FUNDING_INTERVAL_MS) > (lastSettled / PaperPosition.FUNDING_INTERVAL_MS)
-                if ((dueByNext || dueByInterval) && fundingRate != null && fundingRate.isFinite()) {
+                val validNextFunding = nextFundingTimeMs?.takeIf { it > 0L }
+                val observedDueTime = pos.scheduledFundingTimeMs?.takeIf { it > 0L }
+                val dueByObservedSchedule = observedDueTime != null && now >= observedDueTime && lastSettled < observedDueTime
+                val dueByNextTime = validNextFunding != null && now >= validNextFunding && lastSettled < validNextFunding
+                val dueByRolledInterval = if (validNextFunding != null) {
+                    val prevFundingTime = validNextFunding - PaperPosition.FUNDING_INTERVAL_MS
+                    prevFundingTime > 0L && now >= prevFundingTime && lastSettled < prevFundingTime
+                } else false
+                val dueByClockBoundary = validNextFunding == null &&
+                    (now / PaperPosition.FUNDING_INTERVAL_MS) > (lastSettled / PaperPosition.FUNDING_INTERVAL_MS)
+
+                if ((dueByObservedSchedule || dueByNextTime || dueByRolledInterval || dueByClockBoundary) &&
+                    fundingRate != null && fundingRate.isFinite()
+                ) {
                     // Positive rate -> LONG pays, SHORT receives
                     val fundingCost = if (pos.side == OrderSide.LONG) {
                         pos.remainingNotionalUsd * fundingRate
                     } else {
                         -pos.remainingNotionalUsd * fundingRate
                     }
-                    fundingDeltaTotal += fundingCost
+                    val oldFree = freeEq
                     freeEq = (freeEq - fundingCost).coerceAtLeast(0.0)
+                    val actualFundingDebit = oldFree - freeEq
+                    fundingDeltaTotal += actualFundingDebit
+                    realizedDeltaTotal -= actualFundingDebit
+                    val settledMarker = listOfNotNull(
+                        observedDueTime?.takeIf { dueByObservedSchedule },
+                        validNextFunding?.takeIf { dueByNextTime },
+                        validNextFunding?.let { it - PaperPosition.FUNDING_INTERVAL_MS }?.takeIf { dueByRolledInterval }
+                    ).maxOrNull() ?: now
                     pos = pos.copy(
-                        fundingPaidUsd = pos.fundingPaidUsd + fundingCost,
-                        lastFundingSettledAtMs = now,
-                        scheduledFundingTimeMs = nextFundingTimeMs?.let {
-                            if (it > now) it else it + PaperPosition.FUNDING_INTERVAL_MS
-                        }
+                        fundingPaidUsd = pos.fundingPaidUsd + actualFundingDebit,
+                        lastFundingSettledAtMs = maxOf(settledMarker, now),
+                        scheduledFundingTimeMs = validNextFunding?.takeIf { it > now }
                     )
+                } else if (validNextFunding != null && validNextFunding > now && pos.scheduledFundingTimeMs != validNextFunding) {
+                    pos = pos.copy(scheduledFundingTimeMs = validNextFunding)
                 }
 
                 val gross = computeGrossPnlUsd(pos.side, pos.entryPrice, markPrice, pos.remainingQuantity)
                 val estExitFee = pos.remainingNotionalUsd * (pos.takerFeeRatePct / 100.0)
-                val remEntryFee = pos.entryFeeUsd * (pos.remainingMarginUsd / pos.initialMarginUsd.coerceAtLeast(1e-6))
-                val netUnreal = (gross - remEntryFee - estExitFee - pos.fundingPaidUsd)
+                val remFrac = pos.remainingMarginUsd / pos.initialMarginUsd.coerceAtLeast(1e-6)
+                val remEntryFee = pos.entryFeeUsd * remFrac
+                val remFunding = pos.fundingPaidUsd * remFrac
+                val netUnreal = gross - remEntryFee - estExitFee - remFunding
                 val roiPct = computeReturnOnMarginPct(pos.side, pos.entryPrice, markPrice, pos.leverage)
 
                 pos = pos.copy(
@@ -554,6 +603,7 @@ class PaperTradingEngine(
             snap = recomputeTotalsLocked(
                 snap.copy(
                     freeEquityUsd = freeEq,
+                    realizedNetPnlUsd = snap.realizedNetPnlUsd + realizedDeltaTotal,
                     totalFeesPaidUsd = snap.totalFeesPaidUsd + feeDelta,
                     totalFundingPaidUsd = snap.totalFundingPaidUsd + fundingDeltaTotal,
                     pendingOrders = stillPending,
@@ -589,8 +639,13 @@ class PaperTradingEngine(
 
     private fun recomputeTotalsLocked(snap: PaperAccountSnapshot): PaperAccountSnapshot {
         val openLocked = snap.openPositions.sumOf { it.remainingMarginUsd }
-        val pendingLocked = snap.pendingOrders.sumOf { it.marginUsd }
-        val unreal = snap.openPositions.sumOf { it.netUnrealizedPnlUsd }
+        val pendingLocked = snap.pendingOrders.sumOf { it.marginUsd + it.reservedFeeUsd }
+        // Entry fee and funding are already reflected in freeEquityUsd & realizedNetPnlUsd;
+        // account unrealizedNetPnlUsd counts only open gross PnL minus estimated exit fee (clamped to isolated margin).
+        val unreal = snap.openPositions.sumOf { p ->
+            (p.grossUnrealizedPnlUsd - p.remainingNotionalUsd * (p.takerFeeRatePct / 100.0))
+                .coerceAtLeast(-p.remainingMarginUsd)
+        }
         return snap.copy(
             lockedMarginUsd = openLocked + pendingLocked,
             unrealizedNetPnlUsd = unreal

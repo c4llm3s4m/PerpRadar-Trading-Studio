@@ -59,6 +59,29 @@ class TelemetryHarvester(
     }
 
     /**
+     * Seeds the in-memory PRE-window ring buffer from historical closed bars
+     * without appending duplicate/backfilled rows to `baseline_bars.csv` or advancing POST trackers.
+     */
+    fun seedPreHistory(symbol: String, timeframe: String, closedSnapshots: List<TelemetrySnapshot>) {
+        if (closedSnapshots.isEmpty()) return
+        val sym = symbol.uppercase()
+        val tf = timeframe.lowercase()
+        val key = "$sym|$tf"
+        val cap = preBarsCount.coerceAtLeast(1)
+
+        synchronized(lock) {
+            val existing = closedBarRings[key]?.toList().orEmpty()
+            val merged = (existing + closedSnapshots)
+                .distinctBy { it.decisionBarCloseTimeMs }
+                .sortedBy { it.decisionBarCloseTimeMs }
+                .takeLast(cap)
+            val ring = ArrayDeque<TelemetrySnapshot>(cap + 4)
+            merged.forEach { ring.addLast(it) }
+            closedBarRings[key] = ring
+        }
+    }
+
+    /**
      * Records a fully closed bar for:
      * 1. PRE-window ring buffer
      * 2. Active POST-window trackers for open/recently closed trades on the same symbol & timeframe

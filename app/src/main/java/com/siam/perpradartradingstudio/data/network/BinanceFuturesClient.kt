@@ -10,6 +10,7 @@ import com.siam.perpradartradingstudio.data.model.PremiumIndexResponse
 import com.siam.perpradartradingstudio.data.model.Ticker24hrResponse
 import com.siam.perpradartradingstudio.data.model.Timeframe
 import com.siam.perpradartradingstudio.data.model.TopTraderLongShortRatioResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -18,6 +19,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -60,10 +62,11 @@ class BinanceFuturesClient(
     }
 
     private val client: OkHttpClient = okHttpClient ?: OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply { maxRequestsPerHost = 12 })
         .addInterceptor(rateLimiter.interceptor)
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
         .build()
 
     val exchangeInfoCache = ExchangeInfoCache()
@@ -108,12 +111,12 @@ class BinanceFuturesClient(
         klineLimit: Int = DEFAULT_KLINES_LIMIT,
         historyLimit: Int = DEFAULT_HISTORY_LIMIT
     ): SymbolTelemetryBundle = coroutineScope {
-        val premDeferred = async { runCatching { fetchPremiumIndex(symbol) }.getOrNull() }
-        val oiDeferred = async { runCatching { fetchOpenInterest(symbol) }.getOrNull() }
-        val oiHistDeferred = async { runCatching { fetchOpenInterestHist(symbol, timeframe, historyLimit) }.getOrDefault(emptyList()) }
-        val globalLsDeferred = async { runCatching { fetchGlobalLongShort(symbol, timeframe, historyLimit) }.getOrDefault(emptyList()) }
-        val topPosDeferred = async { runCatching { fetchTopTraderPosition(symbol, timeframe, historyLimit) }.getOrDefault(emptyList()) }
         val klinesDeferred = async { fetchKlines(symbol, timeframe, klineLimit) }
+        val premDeferred = async { runCatchingNonCancellable { fetchPremiumIndex(symbol) } }
+        val oiDeferred = async { runCatchingNonCancellable { fetchOpenInterest(symbol) } }
+        val oiHistDeferred = async { runCatchingNonCancellable { fetchOpenInterestHist(symbol, timeframe, historyLimit) } ?: emptyList() }
+        val globalLsDeferred = async { runCatchingNonCancellable { fetchGlobalLongShort(symbol, timeframe, historyLimit) } ?: emptyList() }
+        val topPosDeferred = async { runCatchingNonCancellable { fetchTopTraderPosition(symbol, timeframe, historyLimit) } ?: emptyList() }
 
         SymbolTelemetryBundle(
             premiumIndex = premDeferred.await(),
@@ -123,6 +126,14 @@ class BinanceFuturesClient(
             topTraderPosition = topPosDeferred.await(),
             klines = klinesDeferred.await()
         )
+    }
+
+    private inline fun <T> runCatchingNonCancellable(block: () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
     }
 
     suspend fun fetchPremiumIndex(symbol: String): PremiumIndexResponse {

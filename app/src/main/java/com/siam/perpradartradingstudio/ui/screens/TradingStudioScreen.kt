@@ -65,7 +65,8 @@ import com.siam.perpradartradingstudio.ui.chart.TradeChartMarker
 import com.siam.perpradartradingstudio.ui.chart.TradeMarkerKind
 import com.siam.perpradartradingstudio.ui.chart.TradingChartCanvas
 import com.siam.perpradartradingstudio.ui.chart.formatCandleCountdown
-import com.siam.perpradartradingstudio.ui.chart.toOhlcvCandle
+import com.siam.perpradartradingstudio.ui.chart.formatPriceShort
+import com.siam.perpradartradingstudio.ui.chart.mergeChartCandlesWithLiveTick
 import com.siam.perpradartradingstudio.ui.components.ExecutionPanel
 import com.siam.perpradartradingstudio.ui.components.HarvestJournalSheet
 import com.siam.perpradartradingstudio.ui.components.IndicatorSettingsDialog
@@ -161,8 +162,13 @@ fun TradingStudioScreen(
                             priceDecimals = state.priceDecimals,
                             account = state.account,
                             activePosition = state.activePositionForSymbol,
+                            isLoadingChart = state.isLoadingChart,
+                            openPositionsForSymbol = state.openPositionsForSymbol,
+                            otherOpenPositions = state.otherSymbolOpenPositions,
+                            onSwitchSymbol = { sym -> viewModel.switchMarket(sym, state.activeTimeframe) },
                             onExecuteOrder = { side, type, lev, margin, lim, sl, tp, tag, note ->
-                                viewModel.executeOrder(side, type, lev, margin, lim, sl, tp, tag, note)
+                                viewModel.executeOrder(side, type, lev, margin, lim, sl, tp, tag, note) !is
+                                    com.siam.perpradartradingstudio.data.trading.OrderActionResult.Rejected
                             },
                             onUpdateSlTp = { id, sl, tp -> viewModel.updateSlTp(id, sl, tp) },
                             onClosePosition = { id, tag, frac -> viewModel.closePosition(id, tag, frac) },
@@ -204,8 +210,13 @@ fun TradingStudioScreen(
                                 priceDecimals = state.priceDecimals,
                                 account = state.account,
                                 activePosition = state.activePositionForSymbol,
+                                isLoadingChart = state.isLoadingChart,
+                                openPositionsForSymbol = state.openPositionsForSymbol,
+                                otherOpenPositions = state.otherSymbolOpenPositions,
+                                onSwitchSymbol = { sym -> viewModel.switchMarket(sym, state.activeTimeframe) },
                                 onExecuteOrder = { side, type, lev, margin, lim, sl, tp, tag, note ->
-                                    viewModel.executeOrder(side, type, lev, margin, lim, sl, tp, tag, note)
+                                    viewModel.executeOrder(side, type, lev, margin, lim, sl, tp, tag, note) !is
+                                        com.siam.perpradartradingstudio.data.trading.OrderActionResult.Rejected
                                 },
                                 onUpdateSlTp = { id, sl, tp -> viewModel.updateSlTp(id, sl, tp) },
                                 onClosePosition = { id, tag, frac -> viewModel.closePosition(id, tag, frac) },
@@ -268,18 +279,6 @@ private fun ChartArea(
 ) {
     var isScrolledAway by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var liveTickCandle by remember(state.activeSymbol, state.activeTimeframe) {
-        mutableStateOf<com.siam.perpradartradingstudio.ui.chart.OhlcvCandle?>(null)
-    }
-
-    // Consume conflated ticks (100–250ms cadence) straight into the Compose Canvas trailing bar
-    LaunchedEffect(viewModel.conflatedTicks, state.activeSymbol) {
-        viewModel.conflatedTicks.collect { tick ->
-            if (tick.symbol == state.activeSymbol) {
-                liveTickCandle = tick.candle.toOhlcvCandle(isClosed = tick.isClosed)
-            }
-        }
-    }
 
     // 1s clock tick driving the live candle countdown pill
     LaunchedEffect(Unit) {
@@ -289,26 +288,19 @@ private fun ChartArea(
         }
     }
 
-    // Build ascending OhlcvCandle list merging latest conflated trailing tick seamlessly
-    val candles = remember(state.chartBundle.candles, liveTickCandle) {
-        val base = state.chartBundle.candles.mapIndexed { idx, k ->
-            val isClosed = idx < state.chartBundle.candles.lastIndex || k.closeTime <= nowMs - 2_000L
-            k.toOhlcvCandle(isClosed = isClosed)
-        }
-        val live = liveTickCandle
-        if (live == null || base.isEmpty()) base
-        else {
-            val last = base.last()
-            when {
-                live.openTimeMs == last.openTimeMs -> base.dropLast(1) + live
-                live.openTimeMs > last.openTimeMs -> base + live
-                else -> base
-            }
-        }
+    // Consume ViewModel-owned conflated live tick (atomic with state.livePrice and preserved
+    // across compact tab switches & recompositions) without letting stale ticks revert REST bars.
+    val activeLiveTick = state.liveChartTick?.takeIf { tick ->
+        tick.symbol == state.activeSymbol &&
+            (tick.timeframe.isEmpty() || tick.timeframe.equals(state.activeTimeframe.apiValue, ignoreCase = true))
+    }
+    val candles = remember(state.chartBundle.candles, activeLiveTick) {
+        mergeChartCandlesWithLiveTick(state.chartBundle.candles, activeLiveTick)
     }
 
     val trailingCloseMs = candles.lastOrNull()?.takeIf { !it.isClosed }?.closeTimeMs
-    val countdownText = trailingCloseMs?.let { formatCandleCountdown(it - nowMs) }
+    val remainingMs = trailingCloseMs?.let { it - nowMs } ?: 0L
+    val countdownText = if (remainingMs > 0L) formatCandleCountdown(remainingMs) else null
 
     val activePos = state.activePositionForSymbol
     val priceLines = remember(activePos) {
@@ -431,7 +423,7 @@ private fun ChartArea(
             val barMetrics = displayCandle?.let { ChartCrosshairMath.computeBarMetrics(it) }
             val lastRavv = state.chartBundle.ravv.lastOrNull()
             val adxTxt = lastRavv?.adx?.let { "%.1f".format(Locale.US, it) } ?: "—"
-            val vwapTxt = lastRavv?.adxVwap?.let { "%.${state.priceDecimals.coerceIn(2, 6)}f".format(Locale.US, it) } ?: "—"
+            val vwapTxt = lastRavv?.adxVwap?.let { formatPriceShort(it, state.priceDecimals) } ?: "—"
             val chgTxt = barMetrics?.changePct?.let { "%+.2f%%".format(Locale.US, it) } ?: "—"
             val tbTxt = barMetrics?.takerBuyPct?.let { "TB %.0f%%".format(Locale.US, it) } ?: ""
 
@@ -551,7 +543,7 @@ private fun TopWorkspaceBar(
 
         Column {
             Text(
-                text = if (livePrice > 0.0) String.format(Locale.US, "%.${priceDecimals.coerceIn(2, 6)}f", livePrice) else "—",
+                text = if (livePrice > 0.0) formatPriceShort(livePrice, priceDecimals) else "—",
                 color = LightText,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
