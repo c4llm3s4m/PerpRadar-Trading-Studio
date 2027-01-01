@@ -31,14 +31,26 @@ object TelemetryDerivedMetrics {
         return ((100.0 - netDeltaPct.coerceIn(-100.0, 100.0)) / 2.0).coerceIn(0.0, 100.0)
     }
 
+    fun selectLatestClosedCandle(
+        klines: List<KlineCandle>,
+        effectiveCapturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): KlineCandle? {
+        val cutoffMs = effectiveCapturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+        return klines.lastOrNull { it.closeTime <= cutoffMs }
+    }
+
     fun closedDeltaPct(
         klines: List<KlineCandle>,
         capturedAtMs: Long,
         closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
     ): Double? {
         if (klines.isEmpty()) return null
-        val cutoffMs = capturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
-        val latestClosed = klines.lastOrNull { it.closeTime <= cutoffMs } ?: return null
+        val latestClosed = selectLatestClosedCandle(
+            klines = klines,
+            effectiveCapturedAtMs = capturedAtMs,
+            closeSettleMarginMs = closeSettleMarginMs
+        ) ?: return null
         return boundedNetDeltaPct(
             buyVol = latestClosed.takerBuyBaseVolume,
             sellVol = latestClosed.takerSellBaseVolume

@@ -10,9 +10,11 @@ import com.siam.perpradartradingstudio.data.model.GateCheckItem
 import com.siam.perpradartradingstudio.data.model.KlineCandle
 import com.siam.perpradartradingstudio.data.model.ScannerRowState
 import com.siam.perpradartradingstudio.data.model.StageHysteresisState
+import com.siam.perpradartradingstudio.data.model.StagePolarity
 import com.siam.perpradartradingstudio.data.model.StageTransitionEvent
 import com.siam.perpradartradingstudio.data.model.ValtVolatilityState
 import com.siam.perpradartradingstudio.data.model.WarningFlag
+import com.siam.perpradartradingstudio.data.model.stagePolarityOf
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
@@ -26,8 +28,41 @@ class StageHysteresisTracker {
     }
 
     @Synchronized
+    fun remove(symbol: String, timeframe: String) {
+        states.remove(symbol to timeframe)
+    }
+
+    @Synchronized
     fun getState(symbol: String, timeframe: String): StageHysteresisState? =
         states[symbol to timeframe]
+
+    /**
+     * Previews the active directional polarity and effective `polarityAgeBars` for the upcoming
+     * closed bar without mutating tracker state. Used to feed chronological maturity into
+     * `FlowConsensusEngine.evaluate(...)` before committing hysteresis.
+     */
+    @Synchronized
+    fun previewPolarityContext(
+        symbol: String,
+        timeframe: String,
+        latestClosedBarCloseTimeMs: Long?
+    ): Pair<StagePolarity?, Int> {
+        val existing = states[symbol to timeframe] ?: return null to 0
+        val polarity = stagePolarityOf(existing.confirmedStage)
+        if (polarity == StagePolarity.NEUTRAL) {
+            return StagePolarity.NEUTRAL to 0
+        }
+        val isNewClosedBar = isDistinctNewClosedBar(
+            existingLastCloseMs = existing.lastClosedBarCloseTimeMs,
+            latestClosedBarCloseTimeMs = latestClosedBarCloseTimeMs
+        )
+        val effectiveAge = if (isNewClosedBar) {
+            existing.polarityAgeBars + 1
+        } else {
+            existing.polarityAgeBars
+        }
+        return polarity to effectiveAge
+    }
 
     @Synchronized
     fun update(
@@ -38,85 +73,246 @@ class StageHysteresisTracker {
         tradeabilityScore: Int,
         tradeabilityTier: String,
         price: Double,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        latestClosedBarCloseTimeMs: Long? = null,
+        structuralDirectionScore: Int? = null,
+        tacticalDirectionScore: Int? = null
     ): Pair<StageHysteresisState, StageTransitionEvent?> {
         val key = symbol to timeframe
-        val rawBearSub = deriveBearSubStage(rawStage, crowdingRiskScore)
         val existing = states[key]
 
         if (existing == null) {
+            val initialBearSub = deriveBearSubStage(
+                campaignStage = rawStage,
+                crowdingRiskScore = crowdingRiskScore,
+                polarityAgeBars = 0
+            )
             val initial = StageHysteresisState(
                 confirmedStage = rawStage,
-                confirmedBearSubStage = rawBearSub,
+                confirmedBearSubStage = initialBearSub,
                 pendingStage = null,
                 pendingBearSubStage = null,
-                pendingCount = 0
+                pendingCount = 0,
+                polarityAgeBars = 0,
+                lastClosedBarCloseTimeMs = latestClosedBarCloseTimeMs
             )
             states[key] = initial
             return initial to null
         }
 
-        val matchesConfirmed = rawStage == existing.confirmedStage &&
-            rawBearSub == existing.confirmedBearSubStage
+        val isNewClosedBar = isDistinctNewClosedBar(
+            existingLastCloseMs = existing.lastClosedBarCloseTimeMs,
+            latestClosedBarCloseTimeMs = latestClosedBarCloseTimeMs
+        )
+        if (!isNewClosedBar) {
+            return existing to null
+        }
+
+        val nextLastCloseMs = latestClosedBarCloseTimeMs ?: existing.lastClosedBarCloseTimeMs
+        val currentPolarity = stagePolarityOf(existing.confirmedStage)
+        val effectiveAgeBars = if (currentPolarity == StagePolarity.NEUTRAL) {
+            0
+        } else {
+            existing.polarityAgeBars + 1
+        }
+
+        val isBearSqueezeExit = existing.confirmedStage == "LATE-STAGE BEAR / SQUEEZE RISK" &&
+            ((structuralDirectionScore != null && structuralDirectionScore >= 45) ||
+                (tacticalDirectionScore != null && tacticalDirectionScore > 55))
+
+        val targetStage = resolveTargetStage(
+            confirmedStage = existing.confirmedStage,
+            rawStage = rawStage,
+            effectiveAgeBars = effectiveAgeBars,
+            isBearSqueezeExit = isBearSqueezeExit,
+            hasClosedBarClock = latestClosedBarCloseTimeMs != null
+        )
+        val bearSubAgeForDerivation = if (currentPolarity == StagePolarity.BEAR) effectiveAgeBars else 0
+        val targetBearSub = if (
+            existing.confirmedStage == "LATE-STAGE BEAR / SQUEEZE RISK" &&
+            targetStage == "EARLY / ESTABLISHED BEAR"
+        ) {
+            BearSubStage.ESTABLISHED_BEAR
+        } else {
+            deriveBearSubStage(
+                campaignStage = targetStage,
+                crowdingRiskScore = crowdingRiskScore,
+                polarityAgeBars = bearSubAgeForDerivation
+            )
+        }
+
+        val matchesConfirmed = targetStage == existing.confirmedStage &&
+            targetBearSub == existing.confirmedBearSubStage
 
         if (matchesConfirmed) {
             val updated = existing.copy(
                 pendingStage = null,
                 pendingBearSubStage = null,
-                pendingCount = 0
+                pendingCount = 0,
+                polarityAgeBars = effectiveAgeBars,
+                lastClosedBarCloseTimeMs = nextLastCloseMs
             )
             states[key] = updated
             return updated to null
         }
 
-        val matchesPending = rawStage == existing.pendingStage &&
-            rawBearSub == existing.pendingBearSubStage
+        val isBullExhaustionFastExit = targetStage == "BULL EXHAUSTION" &&
+            (existing.confirmedStage == "ESTABLISHED BULL" ||
+                existing.confirmedStage == "LATE-STAGE BULL")
+        val isBearSqueezeFastExit = existing.confirmedStage == "LATE-STAGE BEAR / SQUEEZE RISK" &&
+            targetStage == "RANGEBOUND / ROTATION" &&
+            isBearSqueezeExit
+        val requiredBars = if (isBullExhaustionFastExit || isBearSqueezeFastExit) 1 else 2
 
-        return if (matchesPending) {
-            val nextCount = existing.pendingCount + 1
-            if (nextCount >= 2) {
-                val fromLabel = formatStageLabel(existing.confirmedStage, existing.confirmedBearSubStage)
-                val toLabel = formatStageLabel(rawStage, rawBearSub)
-                val committed = StageHysteresisState(
-                    confirmedStage = rawStage,
-                    confirmedBearSubStage = rawBearSub,
-                    pendingStage = null,
-                    pendingBearSubStage = null,
-                    pendingCount = 0
-                )
-                states[key] = committed
-                val event = StageTransitionEvent(
-                    id = eventIdCounter.getAndIncrement(),
-                    timestampMs = nowMs,
-                    symbol = symbol,
-                    timeframe = timeframe,
-                    fromStage = fromLabel,
-                    toStage = toLabel,
-                    tradeabilityScore = tradeabilityScore,
-                    tradeabilityTier = tradeabilityTier,
-                    price = price
-                )
-                committed to event
+        val matchesPending = targetStage == existing.pendingStage &&
+            targetBearSub == existing.pendingBearSubStage
+        val nextCount = if (matchesPending) existing.pendingCount + 1 else 1
+
+        return if (nextCount >= requiredBars) {
+            val fromLabel = formatStageLabel(existing.confirmedStage, existing.confirmedBearSubStage)
+            val toLabel = formatStageLabel(targetStage, targetBearSub)
+            val nextPolarity = stagePolarityOf(targetStage)
+            val committedAgeBars = if (nextPolarity == StagePolarity.NEUTRAL || nextPolarity != currentPolarity) {
+                0
             } else {
-                val updated = existing.copy(pendingCount = nextCount)
-                states[key] = updated
-                updated to null
+                effectiveAgeBars
             }
+            val committed = StageHysteresisState(
+                confirmedStage = targetStage,
+                confirmedBearSubStage = targetBearSub,
+                pendingStage = null,
+                pendingBearSubStage = null,
+                pendingCount = 0,
+                polarityAgeBars = committedAgeBars,
+                lastClosedBarCloseTimeMs = nextLastCloseMs
+            )
+            states[key] = committed
+            val event = StageTransitionEvent(
+                id = eventIdCounter.getAndIncrement(),
+                timestampMs = nowMs,
+                symbol = symbol,
+                timeframe = timeframe,
+                fromStage = fromLabel,
+                toStage = toLabel,
+                tradeabilityScore = tradeabilityScore,
+                tradeabilityTier = tradeabilityTier,
+                price = price
+            )
+            committed to event
         } else {
             val updated = existing.copy(
-                pendingStage = rawStage,
-                pendingBearSubStage = rawBearSub,
-                pendingCount = 1
+                pendingStage = targetStage,
+                pendingBearSubStage = targetBearSub,
+                pendingCount = nextCount,
+                polarityAgeBars = effectiveAgeBars,
+                lastClosedBarCloseTimeMs = nextLastCloseMs
             )
             states[key] = updated
             updated to null
         }
     }
 
+    private fun isDistinctNewClosedBar(
+        existingLastCloseMs: Long?,
+        latestClosedBarCloseTimeMs: Long?
+    ): Boolean = when {
+        latestClosedBarCloseTimeMs == null && existingLastCloseMs == null -> true
+        latestClosedBarCloseTimeMs == null -> false
+        existingLastCloseMs == null -> true
+        else -> latestClosedBarCloseTimeMs > existingLastCloseMs
+    }
+
+    private fun resolveTargetStage(
+        confirmedStage: String,
+        rawStage: String,
+        effectiveAgeBars: Int,
+        isBearSqueezeExit: Boolean,
+        hasClosedBarClock: Boolean
+    ): String {
+        val fromPolarity = stagePolarityOf(confirmedStage)
+        val rawPolarity = stagePolarityOf(rawStage)
+
+        if (isBearSqueezeExit) {
+            return "RANGEBOUND / ROTATION"
+        }
+
+        // Strict cross-polarity bridge: BEAR <-> BULL must step through NEUTRAL first
+        if (fromPolarity == StagePolarity.BEAR && rawPolarity == StagePolarity.BULL) {
+            return "RANGEBOUND / ROTATION"
+        }
+        if (fromPolarity == StagePolarity.BULL && rawPolarity == StagePolarity.BEAR) {
+            return "RANGEBOUND / ROTATION"
+        }
+
+        // From NEUTRAL (RANGEBOUND / ROTATION or DISTRIBUTION): no same-side stage skipping
+        if (fromPolarity == StagePolarity.NEUTRAL) {
+            return when (rawStage) {
+                "ESTABLISHED BULL", "LATE-STAGE BULL" -> "EARLY BULL"
+                "BULL EXHAUSTION" -> confirmedStage
+                "LATE-STAGE BEAR / SQUEEZE RISK" -> "EARLY / ESTABLISHED BEAR"
+                else -> rawStage
+            }
+        }
+
+        // Same-side BULL progression & age guards
+        if (fromPolarity == StagePolarity.BULL && rawPolarity == StagePolarity.BULL) {
+            // Mature bull stages cannot regress backwards into EARLY BULL without cycling through NEUTRAL
+            if (rawStage == "EARLY BULL" && confirmedStage != "EARLY BULL") {
+                return "ESTABLISHED BULL"
+            }
+            if (rawStage == "ESTABLISHED BULL" &&
+                confirmedStage == "EARLY BULL" &&
+                hasClosedBarClock &&
+                effectiveAgeBars < 2
+            ) {
+                return "EARLY BULL"
+            }
+            if (rawStage == "BULL EXHAUSTION") {
+                val maturedBull = confirmedStage == "ESTABLISHED BULL" ||
+                    confirmedStage == "LATE-STAGE BULL"
+                if (!maturedBull && effectiveAgeBars < 2) {
+                    return "RANGEBOUND / ROTATION"
+                }
+            }
+            if (rawStage == "LATE-STAGE BULL" && confirmedStage != "LATE-STAGE BULL") {
+                if (effectiveAgeBars < 4) {
+                    return if (confirmedStage == "ESTABLISHED BULL" || effectiveAgeBars >= 2) {
+                        "ESTABLISHED BULL"
+                    } else {
+                        "EARLY BULL"
+                    }
+                }
+                if (confirmedStage == "EARLY BULL") {
+                    return "ESTABLISHED BULL"
+                }
+            }
+        }
+
+        // Same-side BEAR progression & age guard
+        if (fromPolarity == StagePolarity.BEAR && rawPolarity == StagePolarity.BEAR) {
+            if (rawStage == "LATE-STAGE BEAR / SQUEEZE RISK" &&
+                confirmedStage != "LATE-STAGE BEAR / SQUEEZE RISK" &&
+                effectiveAgeBars < 4
+            ) {
+                return "EARLY / ESTABLISHED BEAR"
+            }
+        }
+
+        return rawStage
+    }
+
     companion object {
-        fun deriveBearSubStage(campaignStage: String, crowdingRiskScore: Int): BearSubStage {
+        fun deriveBearSubStage(
+            campaignStage: String,
+            crowdingRiskScore: Int,
+            polarityAgeBars: Int = 0
+        ): BearSubStage {
             if (campaignStage != "EARLY / ESTABLISHED BEAR") return BearSubStage.NONE
-            return if (crowdingRiskScore < 40) BearSubStage.EARLY_BEAR else BearSubStage.ESTABLISHED_BEAR
+            return if (polarityAgeBars < 2 && crowdingRiskScore < 40) {
+                BearSubStage.EARLY_BEAR
+            } else {
+                BearSubStage.ESTABLISHED_BEAR
+            }
         }
 
         fun formatStageLabel(stage: String, bearSub: BearSubStage): String =
@@ -157,6 +353,7 @@ object ScannerEvaluator {
 
         val isSqueezeRisk = stageOverride == "LATE-STAGE BEAR / SQUEEZE RISK" ||
             stageOverride == "LATE-STAGE BULL" ||
+            card8.crowdingRiskScore >= 60 ||
             card8.consensusState in listOf("SHORT SQUEEZE", "CAPITULATION REVERSAL") ||
             (card8.consensusState == "SHORT TRAP" && stageOverride != "EARLY BULL") ||
             card8.intentState == "SHORT SQUEEZE" ||
@@ -188,7 +385,7 @@ object ScannerEvaluator {
         valtState: ValtVolatilityState = ValtVolatilityState.activeDefault(),
         timeframe: String = "5m"
     ): CleanGateChecklist {
-        val gate1 = confirmedStage == "EARLY BULL"
+        val gate1 = confirmedStage == "EARLY BULL" && card8.crowdingRiskScore < 40
         val gate1Detail = "Stage=$confirmedStage | Struct ${card8.structuralDirectionScore} (>55), " +
             "Tact ${card8.tacticalDirectionScore} (>=55), Crowd ${card8.crowdingRiskScore} (<40)"
 
@@ -409,7 +606,12 @@ object ScannerEvaluator {
         valtState: ValtVolatilityState = ValtVolatilityState.activeDefault(),
         recentKlines: List<KlineCandle> = emptyList(),
         hysteresisTracker: StageHysteresisTracker,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        latestClosedBarCloseTimeMs: Long? = TelemetryDerivedMetrics.selectLatestClosedCandle(
+            klines = recentKlines,
+            effectiveCapturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )?.closeTime
     ): Pair<ScannerRowState, StageTransitionEvent?> {
         val (hyst, transition) = hysteresisTracker.update(
             symbol = symbol,
@@ -419,7 +621,10 @@ object ScannerEvaluator {
             tradeabilityScore = card8.tradeabilityScore,
             tradeabilityTier = card8.tradeabilityTier,
             price = livePrice,
-            nowMs = nowMs
+            nowMs = nowMs,
+            latestClosedBarCloseTimeMs = latestClosedBarCloseTimeMs,
+            structuralDirectionScore = card8.structuralDirectionScore,
+            tacticalDirectionScore = card8.tacticalDirectionScore
         )
 
         val warningFlags = computeWarningFlags(
@@ -489,6 +694,7 @@ object ScannerEvaluator {
             pendingStage = hyst.pendingStage,
             pendingBearSubStage = hyst.pendingBearSubStage,
             pendingCount = hyst.pendingCount,
+            polarityAgeBars = hyst.polarityAgeBars,
             warningFlags = warningFlags,
             isChoppy = card8.tradeabilityScore in 41..60,
             cleanBullChecklist = cleanBull,

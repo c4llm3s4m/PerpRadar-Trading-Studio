@@ -124,6 +124,7 @@ data class AlignedPaneBar(
     val crowdingRiskScore: Int? = null,
     val ofActiveRegime: String = "BALANCED FLOW",
     val confirmedStage: String = "RANGEBOUND / ROTATION",
+    val polarityAgeBars: Int = 0,
     val valtIsDeadMarket: Boolean = true,
     val isChoppy: Boolean = false
 )

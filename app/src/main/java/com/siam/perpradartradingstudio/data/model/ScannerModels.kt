@@ -35,12 +35,33 @@ data class CleanGateChecklist(
 )
 
 @Serializable
+enum class StagePolarity {
+    BULL,
+    BEAR,
+    NEUTRAL
+}
+
+fun stagePolarityOf(stage: String): StagePolarity = when (stage) {
+    "EARLY BULL",
+    "ESTABLISHED BULL",
+    "LATE-STAGE BULL",
+    "BULL EXHAUSTION" -> StagePolarity.BULL
+
+    "EARLY / ESTABLISHED BEAR",
+    "LATE-STAGE BEAR / SQUEEZE RISK" -> StagePolarity.BEAR
+
+    else -> StagePolarity.NEUTRAL
+}
+
+@Serializable
 data class StageHysteresisState(
     val confirmedStage: String,
     val confirmedBearSubStage: BearSubStage = BearSubStage.NONE,
     val pendingStage: String? = null,
     val pendingBearSubStage: BearSubStage? = null,
-    val pendingCount: Int = 0
+    val pendingCount: Int = 0,
+    val polarityAgeBars: Int = 0,
+    val lastClosedBarCloseTimeMs: Long? = null
 )
 
 @Serializable
@@ -75,6 +96,7 @@ data class ScannerRowState(
     val pendingStage: String? = null,
     val pendingBearSubStage: BearSubStage? = null,
     val pendingCount: Int = 0,
+    val polarityAgeBars: Int = 0,
     val warningFlags: List<WarningFlag> = emptyList(),
     val isChoppy: Boolean = false,
     val cleanBullChecklist: CleanGateChecklist = CleanGateChecklist(),

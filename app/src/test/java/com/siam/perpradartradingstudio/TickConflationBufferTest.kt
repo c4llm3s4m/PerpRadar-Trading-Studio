@@ -11,7 +11,9 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -104,5 +106,51 @@ class TickConflationBufferTest {
         buf.enqueue("BTCUSDT", candle(300.0), isClosed = false, timeframe = "15m")
         buf.clearPending()
         assertEquals(null, buf.flushNow())
+    }
+
+    @Test
+    fun latestTelemetryBuffer_publishIfNotRegressing_blocksStaleSameTimeframeAndAllowsTimeframeSwitch() {
+        val latest = LatestTelemetryBuffer()
+        val barN = TelemetrySnapshot(
+            capturedAtMs = 600_150L,
+            decisionBarCloseTimeMs = 599_999L,
+            futuresDataPeriodUsed = "5m",
+            closedCandle = candle(125.0, openTime = 300_000L, closeTime = 599_999L),
+            latestClosedIsLastCandle = true,
+            hasWsTick = true,
+            row = ScannerRowState("BTCUSDT", "5m", 125.0, 124.0, 2.0, 1_000_000.0, confirmedStage = "EARLY BULL", polarityAgeBars = 1)
+        )
+        assertTrue(latest.publishIfNotRegressing(barN))
+
+        // Lagging REST sync trying to publish bar N-1 on the same (BTCUSDT, 5m) MUST be rejected
+        val staleBarPrev = barN.copy(
+            capturedAtMs = 600_500L,
+            decisionBarCloseTimeMs = 299_999L,
+            closedCandle = candle(120.0, openTime = 0L, closeTime = 299_999L),
+            row = barN.row.copy(livePrice = 120.0, confirmedStage = "RANGEBOUND / ROTATION", polarityAgeBars = 0)
+        )
+        assertFalse(latest.publishIfNotRegressing(staleBarPrev))
+        assertEquals(599_999L, latest.readInstant()!!.decisionBarCloseTimeMs)
+        assertEquals("EARLY BULL", latest.readInstantForSymbol("BTCUSDT")!!.row.confirmedStage)
+        assertEquals(1, latest.readInstantForSymbol("BTCUSDT")!!.polarityAgeBars)
+
+        // Same closed bar with refreshed live price IS accepted
+        val sameBarLiveRefresh = barN.copy(
+            capturedAtMs = 601_000L,
+            row = barN.row.copy(livePrice = 126.5)
+        )
+        assertTrue(latest.publishIfNotRegressing(sameBarLiveRefresh))
+        assertEquals(126.5, latest.readInstant()!!.row.livePrice, 1e-6)
+
+        // Switching timeframe (5m -> 15m) on the same symbol IS accepted even with a different closeTime
+        val snap15m = barN.copy(
+            capturedAtMs = 602_000L,
+            decisionBarCloseTimeMs = 299_999L,
+            futuresDataPeriodUsed = "15m",
+            row = barN.row.copy(timeframe = "15m", livePrice = 127.0)
+        )
+        assertTrue(latest.publishIfNotRegressing(snap15m))
+        assertEquals("15m", latest.readInstantForSymbol("BTCUSDT")!!.row.timeframe)
+        assertEquals(299_999L, latest.readInstant()!!.decisionBarCloseTimeMs)
     }
 }

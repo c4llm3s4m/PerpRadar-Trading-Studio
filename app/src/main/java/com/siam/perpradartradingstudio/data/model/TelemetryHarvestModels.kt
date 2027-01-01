@@ -33,7 +33,10 @@ data class TelemetrySnapshot(
     val ravv: RavvPoint? = null,
     val rawIntensity: RawIntensityPoint? = null,
     val tsi: TsiPoint? = null
-)
+) {
+    val polarityAgeBars: Int
+        get() = row.polarityAgeBars
+}
 
 @Serializable
 data class TrajectorySnapshotEntry(
@@ -100,7 +103,7 @@ data class StudioHarvestManifest(
     val schemaVersion: Int = 4,
     val studioSchemaVersion: Int = 1,
     val appName: String = "PerpRadarTradingStudio",
-    val calculatorTag: String = "PerpRadarTradingStudio-v2-Standalone",
+    val calculatorTag: String = DEFAULT_CALCULATOR_TAG,
     val baselineHeaderFingerprint: String,
     val tradeEventsHeaderFingerprint: String,
     val createdAtMs: Long,
@@ -110,7 +113,11 @@ data class StudioHarvestManifest(
     val tradeEventRowCount: Int,
     val firstBarCloseTimeMs: Long? = null,
     val lastBarCloseTimeMs: Long? = null
-)
+) {
+    companion object {
+        const val DEFAULT_CALCULATOR_TAG = "V5.2-ChronoStage-Studio-v1"
+    }
+}
 
 @Serializable
 data class HarvestStatusSummary(

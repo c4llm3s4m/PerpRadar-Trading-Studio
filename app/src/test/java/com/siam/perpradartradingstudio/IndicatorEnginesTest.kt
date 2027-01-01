@@ -9,6 +9,7 @@ import com.siam.perpradartradingstudio.data.model.IndicatorSettings
 import com.siam.perpradartradingstudio.data.model.KlineCandle
 import com.siam.perpradartradingstudio.data.model.OpenInterestHistResponse
 import com.siam.perpradartradingstudio.data.model.PremiumIndexResponse
+import com.siam.perpradartradingstudio.data.model.TopTraderLongShortRatioResponse
 import com.siam.perpradartradingstudio.data.model.ValtMoveMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -159,5 +160,280 @@ class IndicatorEnginesTest {
         assertNotNull(last.oiFundingRatePct)
         assertNotNull(last.oiMarkIndexBasisPct)
         assertTrue("Last bar crowding should include live funding+basis", (last.crowdingRiskScore ?: 0) > 0)
+    }
+
+    @Test
+    fun seriesBuilder_chronologicalStageReplay_enforcesNeutralBridgeAndAgeMaturation() {
+        // 3 bearish closed bars -> 9 strong bullish closed bars -> 1 forming bar
+        val candles = ArrayList<KlineCandle>(13)
+        val oiHist = ArrayList<OpenInterestHistResponse>(13)
+        val topPos = ArrayList<TopTraderLongShortRatioResponse>(13)
+        var price = 100.0
+        var oi = 10_000.0
+        for (i in 0 until 13) {
+            val openTime = 1_700_000_000_000L + i * 300_000L
+            val closeTime = openTime + 299_999L
+            val isBear = i < 3
+            val open = price
+            val move = if (isBear) -2.0 else 2.2
+            val close = (open + move).coerceAtLeast(10.0)
+            val high = maxOf(open, close) + 0.4
+            val low = minOf(open, close) - 0.4
+            val vol = 1_000.0 + i * 50.0
+            val buy = if (isBear) vol * 0.20 else vol * 0.85
+            price = close
+            oi += 500.0
+            candles.add(
+                KlineCandle(
+                    openTime = openTime,
+                    open = open,
+                    high = high,
+                    low = low,
+                    close = close,
+                    volume = vol,
+                    closeTime = closeTime,
+                    quoteVolume = vol * close,
+                    trades = 120L,
+                    takerBuyBaseVolume = buy,
+                    takerBuyQuoteVolume = buy * close
+                )
+            )
+            oiHist.add(
+                OpenInterestHistResponse(
+                    symbol = "BTCUSDT",
+                    sumOpenInterest = oi.toString(),
+                    sumOpenInterestValue = (oi * close).toString(),
+                    timestamp = closeTime + 1L
+                )
+            )
+            val (ratio, longP, shortP) = if (isBear) {
+                Triple("0.60", "0.375", "0.625")
+            } else {
+                Triple("3.50", "0.778", "0.222")
+            }
+            topPos.add(
+                TopTraderLongShortRatioResponse(
+                    symbol = "BTCUSDT",
+                    longShortRatio = ratio,
+                    longPosition = longP,
+                    shortPosition = shortP,
+                    timestamp = closeTime + 1L
+                )
+            )
+        }
+
+        val bundle = BarAlignedTelemetrySeriesBuilder.build(
+            candles = candles,
+            timeframe = "5m",
+            openInterestHist = oiHist,
+            topTraderPosition = topPos,
+            globalLongShort = emptyList(),
+            premiumIndex = null,
+            latestConfirmedStage = "ESTABLISHED BULL",
+            latestIsChoppy = false,
+            latestPolarityAgeBars = 4
+        )
+
+        val closedStages = bundle.alignedBars.dropLast(1).map { it.confirmedStage }
+        assertEquals("EARLY / ESTABLISHED BEAR", closedStages[0])
+
+        // Must never teleport directly from BEAR to BULL without stepping through RANGEBOUND / ROTATION
+        for (i in 1 until closedStages.size) {
+            val prev = closedStages[i - 1]
+            val cur = closedStages[i]
+            val prevBear = prev.contains("BEAR")
+            val curBull = cur.contains("BULL")
+            assertTrue(
+                "Illegal direct BEAR -> BULL jump at bar $i ($prev -> $cur): $closedStages",
+                !(prevBear && curBull)
+            )
+        }
+
+        val neutralIdx = closedStages.indexOf("RANGEBOUND / ROTATION")
+        val earlyBullIdx = closedStages.indexOf("EARLY BULL")
+        val estabBullIdx = closedStages.indexOf("ESTABLISHED BULL")
+        assertTrue("Expected neutral bridge in $closedStages", neutralIdx > 0)
+        assertTrue("Expected EARLY BULL after neutral bridge in $closedStages", earlyBullIdx > neutralIdx)
+        assertTrue("Expected ESTABLISHED BULL after EARLY BULL age maturation in $closedStages", estabBullIdx > earlyBullIdx)
+        // Forming bar carries latestConfirmedStage & latestPolarityAgeBars
+        assertEquals("ESTABLISHED BULL", bundle.alignedBars.last().confirmedStage)
+        assertEquals(4, bundle.alignedBars.last().polarityAgeBars)
+    }
+
+    @Test
+    fun seriesBuilder_deadMarketDoesNotOverwriteConfirmedStage() {
+        // Low-vol major candles (0.2% body < 1.5% 5m VALT target -> isDeadMarket = true) with strong bull flow/SMPE/OI
+        val candles = ArrayList<KlineCandle>(26)
+        val oiHist = ArrayList<OpenInterestHistResponse>(26)
+        val topPos = ArrayList<TopTraderLongShortRatioResponse>(26)
+        var price = 100_000.0
+        var oi = 50_000.0
+        for (i in 0 until 26) {
+            val openTime = 1_700_000_000_000L + i * 300_000L
+            val closeTime = openTime + 299_999L
+            val open = price
+            val close = open * 1.002 // +0.20% move -> dead market on 5m VALT (minTargetVolPct = 1.5%)
+            price = close
+            oi *= 1.005
+            candles.add(
+                KlineCandle(
+                    openTime = openTime,
+                    open = open,
+                    high = close * 1.0005,
+                    low = open * 0.9995,
+                    close = close,
+                    volume = 1_000.0 + i * 25.0,
+                    closeTime = closeTime,
+                    quoteVolume = (1_000.0 + i * 25.0) * close,
+                    trades = 300L,
+                    takerBuyBaseVolume = (1_000.0 + i * 25.0) * 0.80,
+                    takerBuyQuoteVolume = (1_000.0 + i * 25.0) * 0.80 * close
+                )
+            )
+            oiHist.add(
+                OpenInterestHistResponse(
+                    symbol = "BTCUSDT",
+                    sumOpenInterest = oi.toString(),
+                    sumOpenInterestValue = (oi * close).toString(),
+                    timestamp = closeTime + 1L
+                )
+            )
+            topPos.add(
+                TopTraderLongShortRatioResponse(
+                    symbol = "BTCUSDT",
+                    longShortRatio = "3.2",
+                    longPosition = "0.76",
+                    shortPosition = "0.24",
+                    timestamp = closeTime + 1L
+                )
+            )
+        }
+
+        val bundle = BarAlignedTelemetrySeriesBuilder.build(
+            candles = candles,
+            timeframe = "5m",
+            openInterestHist = oiHist,
+            topTraderPosition = topPos,
+            globalLongShort = emptyList(),
+            premiumIndex = null,
+            latestConfirmedStage = "ESTABLISHED BULL",
+            latestIsChoppy = false
+        )
+
+        val tailClosed = bundle.alignedBars[bundle.alignedBars.lastIndex - 1]
+        assertTrue("Expected low-vol major bar to be flagged valtIsDeadMarket=true", tailClosed.valtIsDeadMarket)
+        assertTrue(
+            "Expected dead market NOT to overwrite confirmedStage to RANGEBOUND / ROTATION, got ${tailClosed.confirmedStage}",
+            tailClosed.confirmedStage == "EARLY BULL" || tailClosed.confirmedStage == "ESTABLISHED BULL"
+        )
+    }
+
+    @Test
+    fun seriesBuilder_emptyAndSingleBarEdgeCases() {
+        val emptyBundle = BarAlignedTelemetrySeriesBuilder.build(
+            candles = emptyList(),
+            timeframe = "5m",
+            openInterestHist = emptyList(),
+            topTraderPosition = emptyList(),
+            globalLongShort = emptyList(),
+            premiumIndex = null,
+            latestConfirmedStage = "EARLY BULL",
+            latestIsChoppy = false
+        )
+        assertTrue(emptyBundle.alignedBars.isEmpty())
+        assertTrue(emptyBundle.candles.isEmpty())
+
+        val singleCandle = makeTrendingCandles(1)
+        val singleBundle = BarAlignedTelemetrySeriesBuilder.build(
+            candles = singleCandle,
+            timeframe = "5m",
+            openInterestHist = emptyList(),
+            topTraderPosition = emptyList(),
+            globalLongShort = emptyList(),
+            premiumIndex = null,
+            latestConfirmedStage = "DISTRIBUTION",
+            latestIsChoppy = true,
+            latestPolarityAgeBars = 0
+        )
+        assertEquals(1, singleBundle.alignedBars.size)
+        assertEquals("DISTRIBUTION", singleBundle.alignedBars.single().confirmedStage)
+        assertEquals(0, singleBundle.alignedBars.single().polarityAgeBars)
+        assertTrue(singleBundle.alignedBars.single().isChoppy)
+    }
+
+    @Test
+    fun seriesBuilder_formingBarMutationDoesNotAlterHistoricalClosedStages_andHandlesNanVolume() {
+        val baseCandles = makeTrendingCandles(16)
+        val oiHist = baseCandles.mapIndexed { idx, c ->
+            OpenInterestHistResponse(
+                symbol = "BTCUSDT",
+                sumOpenInterest = (10_000.0 + idx * 400.0).toString(),
+                sumOpenInterestValue = ((10_000.0 + idx * 400.0) * c.close).toString(),
+                timestamp = c.closeTime + 1L
+            )
+        }
+        val topPos = baseCandles.map { c ->
+            TopTraderLongShortRatioResponse(
+                symbol = "BTCUSDT",
+                longShortRatio = "3.0",
+                longPosition = "0.75",
+                shortPosition = "0.25",
+                timestamp = c.closeTime + 1L
+            )
+        }
+
+        val bullForming = baseCandles.dropLast(1) + baseCandles.last().copy(
+            takerBuyBaseVolume = baseCandles.last().volume * 0.99
+        )
+        val bearForming = baseCandles.dropLast(1) + baseCandles.last().copy(
+            takerBuyBaseVolume = baseCandles.last().volume * 0.01
+        )
+
+        val bundleBull = BarAlignedTelemetrySeriesBuilder.build(
+            candles = bullForming,
+            timeframe = "5m",
+            openInterestHist = oiHist,
+            topTraderPosition = topPos,
+            globalLongShort = emptyList(),
+            premiumIndex = null,
+            latestConfirmedStage = "EARLY BULL",
+            latestIsChoppy = false,
+            latestPolarityAgeBars = 1
+        )
+        val bundleBear = BarAlignedTelemetrySeriesBuilder.build(
+            candles = bearForming,
+            timeframe = "5m",
+            openInterestHist = oiHist,
+            topTraderPosition = topPos,
+            globalLongShort = emptyList(),
+            premiumIndex = null,
+            latestConfirmedStage = "EARLY BULL",
+            latestIsChoppy = false,
+            latestPolarityAgeBars = 1
+        )
+
+        // All historical closed bars 0..N-2 must be strictly invariant to forming-bar delta mutations
+        assertEquals(
+            bundleBull.alignedBars.dropLast(1).map { it.confirmedStage to it.polarityAgeBars },
+            bundleBear.alignedBars.dropLast(1).map { it.confirmedStage to it.polarityAgeBars }
+        )
+        // Early-window bars (< 20) still keep Pane 2 oiDelta20Pct == null
+        assertNull(bundleBull.alignedBars[10].oiDelta20Pct)
+
+        // NaN volume in one candle must not poison subsequent bars or crash stage replay
+        val nanCandles = baseCandles.mapIndexed { idx, c ->
+            if (idx == 5) c.copy(volume = Double.NaN, takerBuyBaseVolume = Double.NaN) else c
+        }
+        val nanBundle = BarAlignedTelemetrySeriesBuilder.build(
+            candles = nanCandles,
+            timeframe = "5m",
+            openInterestHist = oiHist,
+            topTraderPosition = topPos,
+            globalLongShort = emptyList(),
+            premiumIndex = null,
+            latestConfirmedStage = "EARLY BULL",
+            latestIsChoppy = false
+        )
+        assertEquals(nanCandles.size, nanBundle.alignedBars.size)
     }
 }

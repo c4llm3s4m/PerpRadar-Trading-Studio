@@ -50,10 +50,12 @@ import com.siam.perpradartradingstudio.ui.theme.LightText
 fun IndicatorSettingsDialog(
     settings: IndicatorSettings,
     showRavvBarColors: Boolean,
+    showIndicatorAxisPills: Boolean = true,
     includeBtcContext: Boolean,
     conflationCadenceMs: Long,
     onApply: (IndicatorSettings, Long) -> Unit,
     onToggleRavvBarColors: () -> Unit,
+    onToggleIndicatorAxisPills: () -> Unit = {},
     onToggleBtcContext: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -124,6 +126,7 @@ fun IndicatorSettingsDialog(
                     NumField("Threshold", ravvAdxThresh, { ravvAdxThresh = it }, Modifier.weight(1f))
                 }
                 ToggleRow("Show TREND START / END Labels", ravvShowLabels) { ravvShowLabels = !ravvShowLabels }
+                ToggleRow("Show RAVV Right-Axis Pills", showIndicatorAxisPills) { onToggleIndicatorAxisPills() }
 
                 HorizontalDivider(color = ElevatedBorder)
                 Text("Raw Intensity Tracker (VALT Style)", color = AccentBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)

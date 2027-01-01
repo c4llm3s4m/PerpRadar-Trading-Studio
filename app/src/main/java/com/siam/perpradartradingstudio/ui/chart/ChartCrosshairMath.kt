@@ -1,9 +1,15 @@
 package com.siam.perpradartradingstudio.ui.chart
 
+import java.math.BigDecimal
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.round
 import kotlin.math.roundToInt
 
 data class BarReadoutMetrics(
@@ -13,8 +19,45 @@ data class BarReadoutMetrics(
 )
 
 /**
- * Pure-Kotlin coordinate, snapping, culling, bar-metric, and draggable price-line hit-test helpers
- * ported from DMIATRL2. Zero Android/Compose imports for deterministic JVM unit testing.
+ * Priority tiers for Pane 1 right-axis pills (higher value = higher priority).
+ * Strict order: Crosshair > Live Last-Price + Countdown > Active Entry/SL/TP/Liq > RAVV VWAP > RAVV bands.
+ */
+object AxisPillPriority {
+    const val CROSSHAIR = 100
+    const val LIVE_PRICE = 80
+    const val PRICE_LINE_DRAGGING = 70
+    const val PRICE_LINE = 60
+    const val RAVV_VWAP = 40
+    const val RAVV_BAND = 20
+}
+
+/**
+ * Input candidate for right-axis vertical collision avoidance.
+ */
+data class AxisPillRequest(
+    val id: String,
+    val desiredCenterY: Float,
+    val height: Float,
+    val priority: Int,
+    val suppressible: Boolean = false,
+    val maxNudgePx: Float = height * 2.2f
+)
+
+/**
+ * Resolved right-axis pill placement strictly clamped to its owning pane.
+ */
+data class PlacedAxisPill(
+    val id: String,
+    val top: Float,
+    val height: Float,
+    val priority: Int
+) {
+    val bottom: Float get() = top + height
+}
+
+/**
+ * Pure-Kotlin coordinate, snapping, culling, bar-metric, axis tick, pill collision, and draggable
+ * price-line hit-test helpers ported from DMIATRL2. Zero Android/Compose imports for deterministic JVM unit testing.
  */
 object ChartCrosshairMath {
     const val EMPTY_RIGHT_SNAP_MARGIN_BARS = 0.5f
@@ -159,6 +202,337 @@ object ChartCrosshairMath {
     fun priceForY(y: Float, mainTop: Float, mainH: Float, minP: Double, maxP: Double): Double {
         if (maxP <= minP || mainH <= 0f) return minP
         return maxP - (((y - mainTop) / mainH).toDouble() * (maxP - minP))
+    }
+
+    /**
+     * Computes human-readable axis ticks inside `[minVal, maxVal]` using standard
+     * `1, 2, 2.5, 5 × 10^n` steps (TradingView-style round price/metric grid).
+     *
+     * Handles degenerate inputs safely:
+     * - Non-finite bounds, inverted bounds (`maxVal < minVal`), or `targetCount <= 0` return `emptyList()`.
+     * - Flat or sub-epsilon ranges return `listOf(minVal)`.
+     */
+    fun computeNiceTicks(minVal: Double, maxVal: Double, targetCount: Int = 5): List<Double> {
+        if (!minVal.isFinite() || !maxVal.isFinite()) return emptyList()
+        if (targetCount <= 0 || maxVal < minVal) return emptyList()
+
+        val range = maxVal - minVal
+        if (!range.isFinite()) return emptyList()
+        val scaleRef = max(abs(minVal), abs(maxVal))
+        if (range == 0.0 || (scaleRef > 0.0 && range <= scaleRef * 1e-12) || range <= 1e-300) {
+            return listOf(if (abs(minVal) == 0.0) 0.0 else minVal)
+        }
+
+        val safeTarget = targetCount.coerceAtMost(50)
+        if (safeTarget == 1) {
+            val mid = minVal + range / 2.0
+            return listOf(if (abs(mid) <= max(1e-300, scaleRef * 1e-12)) 0.0 else mid)
+        }
+
+        val rawStep = range / (safeTarget - 1).coerceAtLeast(1)
+        val baseExp = floor(log10(rawStep)).toInt()
+        val mantissas = doubleArrayOf(1.0, 2.0, 2.5, 5.0)
+
+        var bestTicks: List<Double> = emptyList()
+        var bestScore = Double.MAX_VALUE
+
+        for (exp in (baseExp - 1)..(baseExp + 1)) {
+            val mag = 10.0.pow(exp)
+            if (!mag.isFinite() || mag <= 0.0) continue
+            for (m in mantissas) {
+                val step = m * mag
+                if (!step.isFinite() || step <= 0.0) continue
+                if (abs(minVal / step) > 1e15 || abs(maxVal / step) > 1e15) continue
+
+                val eps = step * 1e-9
+                val firstIdx = ceil((minVal - eps) / step).toLong()
+                val lastIdx = floor((maxVal + eps) / step).toLong()
+                val count = lastIdx - firstIdx + 1L
+                if (count <= 0L || count > 100L) continue
+
+                val countDiff = abs(count.toDouble() - safeTarget.toDouble())
+                val underPenalty = if (count < 2L) 10.0 else 0.0
+                val overPenalty = if (count > safeTarget + 2) 0.5 else 0.0
+                val coverage = (((lastIdx - firstIdx).toDouble() * step) / range).coerceIn(0.0, 1.0)
+                val coveragePenalty = (1.0 - coverage) * 0.25
+                val mantissaTie = if (m == 2.5) 0.02 else 0.0
+                val score = countDiff + underPenalty + overPenalty + coveragePenalty + mantissaTie
+
+                if (score < bestScore) {
+                    val isHalf = m == 2.5
+                    val scaledInt = if (isHalf) 25L else m.toLong()
+                    val scaledExp = if (isHalf) exp - 1 else exp
+                    val list = ArrayList<Double>(count.toInt())
+                    for (k in firstIdx..lastIdx) {
+                        val v = BigDecimal.valueOf(k)
+                            .multiply(BigDecimal.valueOf(scaledInt))
+                            .scaleByPowerOfTen(scaledExp)
+                            .toDouble()
+                        if (v.isFinite() && v >= minVal - eps && v <= maxVal + eps) {
+                            list.add(if (abs(v) <= eps) 0.0 else v)
+                        }
+                    }
+                    if (list.isNotEmpty()) {
+                        bestScore = score
+                        bestTicks = list
+                    }
+                }
+            }
+        }
+
+        return if (bestTicks.isNotEmpty()) bestTicks else listOf(minVal, maxVal)
+    }
+
+    /**
+     * Returns the minimum decimal places required to render distinct values spaced by [step]
+     * (supporting `1, 2, 2.5, 5 × 10^n` nice steps without IEEE-754 subtraction noise).
+     */
+    fun decimalsForStep(step: Double, maxDecimals: Int = 8): Int {
+        if (!step.isFinite() || step <= 0.0) return 0
+        val exp = floor(log10(step) + 1e-9).toInt()
+        val mantissa = step / 10.0.pow(exp)
+        val extra = if (abs(mantissa - 2.5) < 0.05) 1 else 0
+        return (-exp + extra).coerceIn(0, maxDecimals.coerceAtLeast(0))
+    }
+
+    /**
+     * Clamps the top Y coordinate of an axis text label or value pill so it stays strictly inside
+     * `[paneTop, paneTop + paneHeight]` (with [marginPx] padding whenever pane height permits)
+     * and is never sliced by the pane's `clipRect`.
+     */
+    fun clampAxisItemTop(
+        desiredTop: Float,
+        paneTop: Float,
+        paneHeight: Float,
+        itemHeight: Float,
+        marginPx: Float = 2f
+    ): Float {
+        if (!desiredTop.isFinite() || !paneTop.isFinite() || !paneHeight.isFinite() || !itemHeight.isFinite()) {
+            return if (paneTop.isFinite()) paneTop else 0f
+        }
+        val safePaneH = paneHeight.coerceAtLeast(0f)
+        val safeItemH = itemHeight.coerceAtLeast(0f)
+        val safeMargin = marginPx.coerceAtLeast(0f)
+        val effectiveMargin = safeMargin.coerceAtMost(((safePaneH - safeItemH) / 2f).coerceAtLeast(0f))
+        val minTop = paneTop + effectiveMargin
+        val maxTop = (paneTop + safePaneH - safeItemH - effectiveMargin).coerceAtLeast(minTop)
+        return desiredTop.coerceIn(minTop, maxTop)
+    }
+
+    /**
+     * Computes exact height for the live last-price (+ optional countdown) pill with crisp spacing.
+     */
+    fun computeLivePricePillHeight(priceHeightPx: Float, countdownHeightPx: Float?): Float {
+        val safePriceH = if (priceHeightPx.isFinite()) priceHeightPx.coerceAtLeast(0f) else 0f
+        val safeCdH = countdownHeightPx?.takeIf { it.isFinite() && it > 0f }
+        return safePriceH + (if (safeCdH != null) safeCdH + 2f else 0f) + 6f
+    }
+
+    /**
+     * Returns true when two vertical intervals `[topA, bottomA]` and `[topB, bottomB]` overlap
+     * (expanded by [padPx]), used to suppress gray axis ticks that would peek partially behind pills.
+     */
+    fun overlapsVerticalRange(
+        topA: Float,
+        bottomA: Float,
+        topB: Float,
+        bottomB: Float,
+        padPx: Float = 1f
+    ): Boolean = topA < bottomB + padPx && bottomA > topB - padPx
+
+    /**
+     * Runs a priority-ordered vertical collision-avoidance pass across right-axis pills inside
+     * `[paneTop, paneTop + paneHeight]`.
+     *
+     * - Processes pills highest-priority first so Crosshair and Live Price keep exact/unobstructed slots.
+     * - Preserves price-axis monotonicity (a higher-price pill never jumps below a lower-price pill).
+     * - Nudges colliding lower-priority pills to the nearest monotonic free slot within `maxNudgePx`.
+     * - Suppresses `suppressible = true` pills (e.g., RAVV bands/VWAP) if no monotonic slot exists
+     *   within `maxNudgePx`, preventing misleading inverted price ordering on the right axis.
+     * - Returns placed pills sorted by `priority` ASCENDING so drawing in iteration order paints
+     *   higher-priority pills on top even in degenerate tiny-pane fallbacks.
+     */
+    fun resolveAxisPillLayout(
+        requests: List<AxisPillRequest>,
+        paneTop: Float,
+        paneHeight: Float,
+        minGapPx: Float = 2f
+    ): List<PlacedAxisPill> {
+        if (requests.isEmpty() || !paneTop.isFinite() || !paneHeight.isFinite() || paneHeight <= 0f) {
+            return emptyList()
+        }
+        val safeGap = if (minGapPx.isFinite()) minGapPx.coerceAtLeast(0f) else 0f
+        val eps = 1e-3f
+
+        val sorted = requests
+            .filter { it.desiredCenterY.isFinite() && it.height.isFinite() && it.height > 0f }
+            .sortedWith(compareByDescending<AxisPillRequest> { it.priority }.thenBy { it.desiredCenterY })
+
+        class PlacedEntry(val pill: PlacedAxisPill, val desiredCenterY: Float)
+        val placed = ArrayList<PlacedEntry>(sorted.size)
+
+        fun overlapsAny(top: Float, h: Float): Boolean {
+            val bot = top + h
+            for (entry in placed) {
+                val p = entry.pill
+                if (top < p.bottom + safeGap - eps && bot > p.top - safeGap + eps) return true
+            }
+            return false
+        }
+
+        fun respectsMonotonicOrder(top: Float, req: AxisPillRequest): Boolean {
+            val bot = top + req.height
+            for (entry in placed) {
+                val p = entry.pill
+                val dy = req.desiredCenterY - entry.desiredCenterY
+                if (dy < -eps) {
+                    // Strictly higher price (smaller Y) must remain above p
+                    if (bot > p.top - safeGap + eps) return false
+                } else if (dy > eps) {
+                    // Strictly lower price (larger Y) must remain below p
+                    if (top < p.bottom + safeGap - eps) return false
+                }
+            }
+            return true
+        }
+
+        fun findBestFreeTop(
+            req: AxisPillRequest,
+            clampedTop: Float,
+            minTop: Float,
+            maxTop: Float,
+            enforceMaxNudge: Boolean,
+            enforceMonotonic: Boolean
+        ): Float? {
+            val maxNudge = if (enforceMaxNudge) req.maxNudgePx.coerceAtLeast(0f) else Float.POSITIVE_INFINITY
+            val candidates = ArrayList<Float>(placed.size * 2 + 2)
+            for (entry in placed) {
+                val p = entry.pill
+                candidates.add(p.top - safeGap - req.height)
+                candidates.add(p.bottom + safeGap)
+            }
+            candidates.add(minTop)
+            candidates.add(maxTop)
+
+            var bestCand: Float? = null
+            var bestCenterDist = Float.POSITIVE_INFINITY
+            var bestTopShift = Float.POSITIVE_INFINITY
+
+            for (cand in candidates) {
+                if (cand < minTop - 0.01f || cand > maxTop + 0.01f) continue
+                val bounded = cand.coerceIn(minTop, maxTop)
+                val shift = abs(bounded - clampedTop)
+                if (shift > maxNudge + 0.01f) continue
+                if (overlapsAny(bounded, req.height)) continue
+                if (enforceMonotonic && !respectsMonotonicOrder(bounded, req)) continue
+
+                val centerDist = abs((bounded + req.height / 2f) - req.desiredCenterY)
+                if (centerDist < bestCenterDist - 0.01f ||
+                    (abs(centerDist - bestCenterDist) <= 0.01f && shift < bestTopShift)
+                ) {
+                    bestCenterDist = centerDist
+                    bestTopShift = shift
+                    bestCand = bounded
+                }
+            }
+            return bestCand
+        }
+
+        for (req in sorted) {
+            val clampedTop = clampAxisItemTop(
+                desiredTop = req.desiredCenterY - req.height / 2f,
+                paneTop = paneTop,
+                paneHeight = paneHeight,
+                itemHeight = req.height,
+                marginPx = 0f
+            )
+            val minTop = paneTop
+            val maxTop = (paneTop + paneHeight - req.height).coerceAtLeast(paneTop)
+
+            val resolvedTop: Float? = if (!overlapsAny(clampedTop, req.height) && respectsMonotonicOrder(clampedTop, req)) {
+                clampedTop
+            } else {
+                val nudgedMonotonic = findBestFreeTop(
+                    req = req,
+                    clampedTop = clampedTop,
+                    minTop = minTop,
+                    maxTop = maxTop,
+                    enforceMaxNudge = true,
+                    enforceMonotonic = true
+                )
+                when {
+                    nudgedMonotonic != null -> nudgedMonotonic
+                    req.suppressible -> null
+                    else -> {
+                        findBestFreeTop(
+                            req = req,
+                            clampedTop = clampedTop,
+                            minTop = minTop,
+                            maxTop = maxTop,
+                            enforceMaxNudge = false,
+                            enforceMonotonic = true
+                        ) ?: findBestFreeTop(
+                            req = req,
+                            clampedTop = clampedTop,
+                            minTop = minTop,
+                            maxTop = maxTop,
+                            enforceMaxNudge = false,
+                            enforceMonotonic = false
+                        ) ?: clampedTop
+                    }
+                }
+            }
+
+            if (resolvedTop != null) {
+                placed.add(
+                    PlacedEntry(
+                        pill = PlacedAxisPill(
+                            id = req.id,
+                            top = resolvedTop,
+                            height = req.height,
+                            priority = req.priority
+                        ),
+                        desiredCenterY = req.desiredCenterY
+                    )
+                )
+            }
+        }
+
+        return placed
+            .map { it.pill }
+            .sortedWith(compareBy<PlacedAxisPill> { it.priority }.thenBy { it.top })
+    }
+
+    /**
+     * Formats a metric sub-pane axis tick or live value with step-aware precision so adjacent ticks
+     * remain clean and distinct across SMPE, Funding %, Basis %, VALT Scale, and Crowding panes.
+     */
+    fun formatMetricAxisValue(
+        value: Double,
+        step: Double,
+        unitSuffix: String,
+        isLivePill: Boolean = false
+    ): String {
+        if (!value.isFinite()) return "--"
+        val clean = if (abs(value) < 1e-12) 0.0 else value
+        val absStep = if (step.isFinite() && step > 0.0) abs(step) else abs(clean)
+        val decimals = when {
+            unitSuffix.isEmpty() -> {
+                val stepDec = decimalsForStep(absStep, maxDecimals = 2)
+                if (stepDec == 0 && (!isLivePill || abs(clean - round(clean)) < 1e-6)) 0 else max(1, stepDec)
+            }
+            unitSuffix == "%" -> {
+                val stepDec = decimalsForStep(absStep, maxDecimals = 4)
+                when {
+                    isLivePill && abs(clean) > 0.0 && abs(clean) < 0.01 -> max(4, stepDec)
+                    isLivePill && abs(clean) < 0.1 -> max(3, stepDec)
+                    isLivePill -> max(2, stepDec)
+                    else -> max(1, stepDec)
+                }
+            }
+            else -> max(2, decimalsForStep(absStep, maxDecimals = 4))
+        }
+        return String.format(Locale.US, "%.${decimals}f%s", clean, unitSuffix)
     }
 
     /**

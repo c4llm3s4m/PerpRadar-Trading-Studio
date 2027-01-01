@@ -1,6 +1,7 @@
 package com.siam.perpradartradingstudio
 
 import com.siam.perpradartradingstudio.data.harvest.HarvestZipExporter
+import com.siam.perpradartradingstudio.data.harvest.StudioHarvestSchema
 import com.siam.perpradartradingstudio.data.harvest.TelemetryHarvester
 import com.siam.perpradartradingstudio.data.model.EntryTag
 import com.siam.perpradartradingstudio.data.model.ExitTag
@@ -10,7 +11,9 @@ import com.siam.perpradartradingstudio.data.model.OrderType
 import com.siam.perpradartradingstudio.data.model.OutcomeClass
 import com.siam.perpradartradingstudio.data.model.PaperPosition
 import com.siam.perpradartradingstudio.data.model.ScannerRowState
+import com.siam.perpradartradingstudio.data.model.StudioHarvestManifest
 import com.siam.perpradartradingstudio.data.model.TelemetrySnapshot
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -183,6 +186,45 @@ class TelemetryHarvesterExportTest {
                 assertEquals(2, csv15m.size) // header + 1 row
                 assertTrue(csv5m[1].contains(",5m,"))
                 assertTrue(csv15m[1].contains(",15m,"))
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun harvestZipExporter_emitsV52CalculatorTagAndPreservesSchemaContracts() {
+        val tmpDir = Files.createTempDirectory("studio_harvest_v52_tag_test").toFile()
+        val exportDir = File(tmpDir, "exports")
+        try {
+            val harvester = TelemetryHarvester(harvestDir = tmpDir, preBarsCount = 3, postBarsCount = 2)
+            harvester.onClosedBar(snap(0))
+            harvester.onClosedBar(snap(1))
+
+            val bundle = HarvestZipExporter.exportToZip(harvester, exportDir, activeTimeframe = "5m")
+            assertEquals("V5.2-ChronoStage-Studio-v1", bundle.manifest.calculatorTag)
+            assertEquals(StudioHarvestSchema.PERP_RADAR_SCHEMA_VERSION, bundle.manifest.schemaVersion)
+            assertEquals(StudioHarvestSchema.STUDIO_SCHEMA_VERSION, bundle.manifest.studioSchemaVersion)
+            assertEquals(StudioHarvestSchema.baselineHeaderFingerprint, bundle.manifest.baselineHeaderFingerprint)
+            assertEquals(StudioHarvestSchema.tradeEventsHeaderFingerprint, bundle.manifest.tradeEventsHeaderFingerprint)
+
+            ZipFile(bundle.zipFile).use { zip ->
+                val manifestJson = zip.getInputStream(zip.getEntry("manifest.json")).bufferedReader().readText()
+                val decoded = Json.decodeFromString(StudioHarvestManifest.serializer(), manifestJson)
+                assertEquals("V5.2-ChronoStage-Studio-v1", decoded.calculatorTag)
+                assertTrue(manifestJson.contains("\"V5.2-ChronoStage-Studio-v1\""))
+
+                val baselineHeader = zip.getInputStream(zip.getEntry("baseline_bars.csv")).bufferedReader().readLine()
+                val tfHeader = zip.getInputStream(zip.getEntry("bars_5m.csv")).bufferedReader().readLine()
+                val eventsHeader = zip.getInputStream(zip.getEntry("trade_events.csv")).bufferedReader().readLine()
+                val summaryHeader = zip.getInputStream(zip.getEntry("trades_summary.csv")).bufferedReader().readLine()
+                val schemaStudioV1 = zip.getInputStream(zip.getEntry("schema_studio_v1.json")).bufferedReader().readText()
+
+                assertEquals(StudioHarvestSchema.baselineHeaderLine, baselineHeader)
+                assertEquals(StudioHarvestSchema.baselineHeaderLine, tfHeader)
+                assertEquals(StudioHarvestSchema.tradeEventsHeaderLine, eventsHeader)
+                assertEquals(StudioHarvestSchema.tradesSummaryHeaderLine, summaryHeader)
+                assertTrue(schemaStudioV1.contains(StudioHarvestSchema.tradeEventsHeaderFingerprint))
             }
         } finally {
             tmpDir.deleteRecursively()

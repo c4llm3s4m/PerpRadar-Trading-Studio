@@ -244,6 +244,7 @@ fun TradingStudioScreen(
         IndicatorSettingsDialog(
             settings = state.indicatorSettings,
             showRavvBarColors = state.showRavvBarColors,
+            showIndicatorAxisPills = state.showIndicatorAxisPills,
             includeBtcContext = state.includeBtcContext,
             conflationCadenceMs = state.conflationCadenceMs,
             onApply = { updatedSettings, cadenceMs ->
@@ -251,6 +252,7 @@ fun TradingStudioScreen(
                 viewModel.updateIndicatorSettings(updatedSettings)
             },
             onToggleRavvBarColors = { viewModel.toggleRavvBarColors() },
+            onToggleIndicatorAxisPills = { viewModel.toggleIndicatorAxisPills() },
             onToggleBtcContext = { viewModel.toggleBtcContext() },
             onDismiss = { showSettingsDialog = false }
         )
@@ -394,6 +396,7 @@ private fun ChartArea(
                 pricePrecision = state.priceDecimals,
                 showRavv = state.showRavv,
                 showRavvBarColors = state.showRavvBarColors,
+                showIndicatorAxisPills = state.showIndicatorAxisPills,
                 regimeShadeMode = state.regimeShadeMode,
                 pane2Mode = state.pane2Mode,
                 pane3Mode = state.pane3Mode,

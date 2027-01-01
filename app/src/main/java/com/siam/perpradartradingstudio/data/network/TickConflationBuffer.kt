@@ -32,15 +32,40 @@ data class ConflatedChartTick(
  * Never gated by the chart frame rate or tick conflation cadence.
  */
 class LatestTelemetryBuffer {
+    private val writeLock = Any()
     private val latestRef = AtomicReference<TelemetrySnapshot?>(null)
     private val bySymbol = ConcurrentHashMap<String, TelemetrySnapshot>()
     private val _latestFlow = MutableStateFlow<TelemetrySnapshot?>(null)
     val latestFlow: StateFlow<TelemetrySnapshot?> = _latestFlow.asStateFlow()
 
     fun publish(snapshot: TelemetrySnapshot) {
-        bySymbol[snapshot.row.symbol.uppercase(Locale.US)] = snapshot
-        latestRef.set(snapshot)
-        _latestFlow.value = snapshot
+        synchronized(writeLock) {
+            bySymbol[snapshot.row.symbol.uppercase(Locale.US)] = snapshot
+            latestRef.set(snapshot)
+            _latestFlow.value = snapshot
+        }
+    }
+
+    /**
+     * Publishes [snapshot] unless the buffer already holds a strictly newer closed bar
+     * (`decisionBarCloseTimeMs`) for the exact same `(symbol, timeframe)` — preventing a lagging
+     * REST sync or settle-margin overlap from regressing an already-committed WebSocket closed bar.
+     */
+    fun publishIfNotRegressing(snapshot: TelemetrySnapshot): Boolean {
+        val symKey = snapshot.row.symbol.uppercase(Locale.US)
+        synchronized(writeLock) {
+            val existing = bySymbol[symKey]
+            val isSameTimeframeRegression = existing != null &&
+                existing.row.timeframe.equals(snapshot.row.timeframe, ignoreCase = true) &&
+                existing.decisionBarCloseTimeMs > snapshot.decisionBarCloseTimeMs
+            if (isSameTimeframeRegression) {
+                return false
+            }
+            bySymbol[symKey] = snapshot
+            latestRef.set(snapshot)
+            _latestFlow.value = snapshot
+            return true
+        }
     }
 
     fun readInstant(): TelemetrySnapshot? = latestRef.get()
@@ -49,14 +74,18 @@ class LatestTelemetryBuffer {
         bySymbol[symbol.uppercase(Locale.US)]
 
     fun clearActive() {
-        latestRef.set(null)
-        _latestFlow.value = null
+        synchronized(writeLock) {
+            latestRef.set(null)
+            _latestFlow.value = null
+        }
     }
 
     fun clear() {
-        bySymbol.clear()
-        latestRef.set(null)
-        _latestFlow.value = null
+        synchronized(writeLock) {
+            bySymbol.clear()
+            latestRef.set(null)
+            _latestFlow.value = null
+        }
     }
 }
 

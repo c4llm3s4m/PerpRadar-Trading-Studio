@@ -5,12 +5,18 @@ import com.siam.perpradartradingstudio.data.model.Card6OiFlowRegimeState
 import com.siam.perpradartradingstudio.data.model.Card7OrderFlowRegimeState
 import com.siam.perpradartradingstudio.data.model.Card8Breakdown
 import com.siam.perpradartradingstudio.data.model.Card8FlowConsensusState
+import com.siam.perpradartradingstudio.data.model.KlineCandle
 import com.siam.perpradartradingstudio.data.model.MarketStateSummary
+import com.siam.perpradartradingstudio.data.model.StagePolarity
 import com.siam.perpradartradingstudio.data.model.SymbolSession
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 object FlowConsensusEngine {
+
+    internal const val CVD_SLOPE_WINDOW_BARS: Int = 20
+    internal const val CVD_SLOPE_DEADBAND_PCT: Double = 3.0
+    internal const val CVD_SLOPE_SATURATION_PCT: Double = 15.0
 
     private val bearCounterFlowRegimes = setOf(
         "EXPANSIVE SELLING",
@@ -26,12 +32,117 @@ object FlowConsensusEngine {
         "THIN-ASK DRIFT"
     )
 
+    /**
+     * Computes closed-bar cumulative CVD slope points in [-15..+15] over the last 20 strictly
+     * closed candles (`closeTime <= nowMs - 2_000L`, falling back to `klines.dropLast(1)` when
+     * `nowMs` is unavailable). Excludes the open forming bar so single intra-bar ticks cannot
+     * swing `structuralDirectionScore` by ±30 points.
+     */
+    internal fun computeCvdTrendPts(
+        klines: List<KlineCandle>,
+        nowMs: Long? = null,
+        closeSettleMarginMs: Long = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+    ): Int {
+        if (klines.isEmpty()) return 0
+        val closedKlines = if (nowMs != null) {
+            val cutoffMs = nowMs - closeSettleMarginMs.coerceAtLeast(0L)
+            klines.filter { it.closeTime <= cutoffMs }
+        } else {
+            klines.dropLast(1)
+        }
+        if (closedKlines.isEmpty()) return 0
+
+        val window = closedKlines.takeLast(CVD_SLOPE_WINDOW_BARS)
+        var netVolumeDelta = 0.0
+        var totalVolume = 0.0
+        for (bar in window) {
+            if (bar.volume.isFinite() && bar.volume > 0.0 && bar.volumeDelta.isFinite()) {
+                netVolumeDelta += bar.volumeDelta
+                totalVolume += bar.volume
+            }
+        }
+        if (!totalVolume.isFinite() || totalVolume <= 0.0 || !netVolumeDelta.isFinite()) return 0
+
+        val normalizedCvdPct = ((netVolumeDelta / totalVolume) * 100.0).coerceIn(-100.0, 100.0)
+        val absPct = abs(normalizedCvdPct)
+        if (absPct <= CVD_SLOPE_DEADBAND_PCT) return 0
+
+        val scaled = (((absPct - CVD_SLOPE_DEADBAND_PCT) /
+            (CVD_SLOPE_SATURATION_PCT - CVD_SLOPE_DEADBAND_PCT)) * 15.0)
+            .roundToInt()
+            .coerceIn(0, 15)
+        return if (normalizedCvdPct >= 0.0) scaled else -scaled
+    }
+
+    /**
+     * V5.2 chronological candidate stage classifier.
+     * Decouples stage maturity from raw crowding by gating mature stages on `polarityAgeBars`
+     * (distinct closed bars spent in the active directional polarity).
+     */
+    internal fun classifyCandidateStage(
+        structuralDirectionScore: Int,
+        tacticalDirectionScore: Int,
+        inventoryScore: Int,
+        crowdingRiskScore: Int,
+        polarityAgeBars: Int = 0,
+        currentPolarity: StagePolarity? = null
+    ): String {
+        val safeAge = polarityAgeBars.coerceAtLeast(0)
+        val bullAge = if (currentPolarity == null || currentPolarity == StagePolarity.BULL) safeAge else 0
+        val bearAge = if (currentPolarity == null || currentPolarity == StagePolarity.BEAR) safeAge else 0
+
+        return when {
+            bullAge >= 4 &&
+                structuralDirectionScore > 65 &&
+                tacticalDirectionScore >= 50 &&
+                crowdingRiskScore > 60 ->
+                "LATE-STAGE BULL"
+
+            bullAge >= 2 &&
+                structuralDirectionScore > 65 &&
+                tacticalDirectionScore < 50 &&
+                crowdingRiskScore > 70 ->
+                "BULL EXHAUSTION"
+
+            bullAge >= 2 &&
+                structuralDirectionScore > 65 &&
+                tacticalDirectionScore >= 50 ->
+                "ESTABLISHED BULL"
+
+            (structuralDirectionScore > 55 && tacticalDirectionScore >= 55) ||
+                (bullAge < 2 && structuralDirectionScore > 65 && tacticalDirectionScore >= 50) ->
+                "EARLY BULL"
+
+            structuralDirectionScore in 45..65 && inventoryScore < 45 ->
+                "DISTRIBUTION"
+
+            bearAge >= 4 &&
+                structuralDirectionScore < 45 &&
+                tacticalDirectionScore <= 55 &&
+                crowdingRiskScore >= 60 ->
+                "LATE-STAGE BEAR / SQUEEZE RISK"
+
+            (structuralDirectionScore < 45 && tacticalDirectionScore <= 45) ||
+                (bearAge < 4 &&
+                    structuralDirectionScore < 45 &&
+                    tacticalDirectionScore <= 55 &&
+                    crowdingRiskScore >= 60) ->
+                "EARLY / ESTABLISHED BEAR"
+
+            else ->
+                "RANGEBOUND / ROTATION"
+        }
+    }
+
     fun evaluate(
         session: SymbolSession,
         smpeState: Card3SmpeState,
         oiState: Card6OiFlowRegimeState,
         ofState: Card7OrderFlowRegimeState,
-        timeframe: String = session.activeTimeframe
+        timeframe: String = session.activeTimeframe,
+        nowMs: Long? = null,
+        polarityAgeBars: Int = 0,
+        currentPolarity: StagePolarity? = null
     ): Card8FlowConsensusState {
         // Core Booleans
         val flowBuying = ofState.deltaPct >= 3.0
@@ -72,14 +183,10 @@ object FlowConsensusEngine {
             else -> -15
         }
 
-        val cvdPoints = session.klines.takeLast(50)
-        val cvdFirst = cvdPoints.firstOrNull()?.volumeDelta ?: 0.0
-        val cvdLast = cvdPoints.lastOrNull()?.volumeDelta ?: 0.0
-        val cvdTrendPts = when {
-            cvdLast > cvdFirst -> 15
-            cvdLast < cvdFirst -> -15
-            else -> 0
-        }
+        val cvdTrendPts = computeCvdTrendPts(
+            klines = session.klines,
+            nowMs = nowMs
+        )
 
         val whalePosRatio = session.topTraderPosition.lastOrNull()?.ratioDouble ?: 1.0
         val whalePosPts = when {
@@ -319,25 +426,15 @@ object FlowConsensusEngine {
             else -> "DO NOT TOUCH"
         }
 
-        // 8) Master CampaignStage Classification (EXACT top-to-bottom precedence)
-        val campaignStage = when {
-            structuralDirectionScore > 55 && tacticalDirectionScore >= 55 && crowdingRiskScore < 40 ->
-                "EARLY BULL"
-            structuralDirectionScore > 65 && tacticalDirectionScore >= 50 && crowdingRiskScore in 40..60 ->
-                "ESTABLISHED BULL"
-            structuralDirectionScore > 65 && tacticalDirectionScore >= 50 && crowdingRiskScore > 60 ->
-                "LATE-STAGE BULL"
-            structuralDirectionScore > 65 && tacticalDirectionScore < 50 && crowdingRiskScore > 70 ->
-                "BULL EXHAUSTION"
-            structuralDirectionScore in 45..65 && inventoryScore < 45 ->
-                "DISTRIBUTION"
-            structuralDirectionScore < 45 && tacticalDirectionScore <= 45 && crowdingRiskScore < 60 ->
-                "EARLY / ESTABLISHED BEAR"
-            structuralDirectionScore < 45 && crowdingRiskScore >= 60 ->
-                "LATE-STAGE BEAR / SQUEEZE RISK"
-            else ->
-                "RANGEBOUND / ROTATION"
-        }
+        // 8) Master CampaignStage Classification (V5.2 chronological maturity rules)
+        val campaignStage = classifyCandidateStage(
+            structuralDirectionScore = structuralDirectionScore,
+            tacticalDirectionScore = tacticalDirectionScore,
+            inventoryScore = inventoryScore,
+            crowdingRiskScore = crowdingRiskScore,
+            polarityAgeBars = polarityAgeBars,
+            currentPolarity = currentPolarity
+        )
 
         // 9) Intent Engine, Consensus Synthesis, Confidence & Conviction
         val ofRegime = ofState.activeRegime
@@ -577,14 +674,19 @@ object FlowConsensusEngine {
                 expectedBehavior = "Both long and short whale inventory expanding; expect sharp stop-hunts before resolution."
             )
         }
+        val isCrowded = crowdingLabel == "HIGH" || crowdingLabel == "EXTREME"
         return when (stage) {
             "EARLY BULL" -> MarketStateSummary(
                 headline = "Early Bullish Campaign • $consensus",
-                expectedBehavior = "Structural & tactical control aligned with low crowding ($crowdingLabel); favors trend continuation."
+                expectedBehavior = if (isCrowded) {
+                    "Early bullish turn under $crowdingLabel crowding; SQUEEZE RISK active — avoid chasing extended bounces."
+                } else {
+                    "Structural & tactical control aligned with $crowdingLabel crowding; favors trend continuation."
+                }
             )
             "ESTABLISHED BULL" -> MarketStateSummary(
                 headline = "Established Bull Trend • $consensus",
-                expectedBehavior = "Strong control with moderate crowding ($crowdingLabel); favor pullbacks over chasing breakouts."
+                expectedBehavior = "Strong control with $crowdingLabel crowding; favor pullbacks over chasing breakouts."
             )
             "LATE-STAGE BULL" -> MarketStateSummary(
                 headline = "Late-Stage Bull • Crowding $crowdingLabel",
@@ -600,7 +702,11 @@ object FlowConsensusEngine {
             )
             "EARLY / ESTABLISHED BEAR" -> MarketStateSummary(
                 headline = "Bearish Campaign • $consensus",
-                expectedBehavior = "Downside structural & tactical alignment without extreme crowding; favors bearish continuation."
+                expectedBehavior = if (isCrowded) {
+                    "Bearish alignment with $crowdingLabel crowding; SQUEEZE RISK active — guard against sharp short-covering snaps."
+                } else {
+                    "Downside structural & tactical alignment with $crowdingLabel crowding; favors bearish continuation."
+                }
             )
             "LATE-STAGE BEAR / SQUEEZE RISK" -> MarketStateSummary(
                 headline = "Late-Stage Bear • Squeeze Risk",

@@ -99,6 +99,7 @@ data class StudioUiState(
     val includeBtcContext: Boolean = true,
     val showRavv: Boolean = true,
     val showRavvBarColors: Boolean = true,
+    val showIndicatorAxisPills: Boolean = true,
     val regimeShadeMode: RegimeShadeMode = RegimeShadeMode.STAGE,
     val pane2Mode: Pane2Mode = Pane2Mode.OI_FLOW,
     val pane3Mode: Pane3Mode = Pane3Mode.SMPE_RATIO,
@@ -265,6 +266,176 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
             }
             return resolvedPrice to matchingTick
         }
+
+        /**
+         * Resolves the freshest confirmed closed candle for a REST sync evaluation:
+         * combines [TelemetryDerivedMetrics.selectLatestClosedCandle] with any candle already
+         * confirmed closed by WebSocket (`lastConfirmedClosedOpenTimeMs`, i.e. `k.x == true` or
+         * bar rollover) so an in-flight REST poll landing inside the 2,000ms settle margin never
+         * regresses CVD, hysteresis, or [LatestTelemetryBuffer] backwards to bar N-1.
+         */
+        internal fun resolveEffectiveClosedCandle(
+            klines: List<KlineCandle>,
+            nowMs: Long,
+            lastConfirmedClosedOpenTimeMs: Long? = null,
+            closeSettleMarginMs: Long = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        ): KlineCandle? {
+            val settled = TelemetryDerivedMetrics.selectLatestClosedCandle(
+                klines = klines,
+                effectiveCapturedAtMs = nowMs,
+                closeSettleMarginMs = closeSettleMarginMs
+            )
+            val confirmed = lastConfirmedClosedOpenTimeMs?.let { openMs ->
+                klines.lastOrNull { it.openTime == openMs }
+            }
+            return when {
+                confirmed != null && (settled == null || confirmed.closeTime > settled.closeTime) -> confirmed
+                else -> settled
+            }
+        }
+
+        /**
+         * Guards live WebSocket metadata refreshes into [LatestTelemetryBuffer] so stale cached
+         * snapshots from another timeframe or prior symbol never get re-published while a new
+         * market/timeframe chart is loading.
+         */
+        internal fun shouldRefreshActiveTelemetryBufferLive(
+            isLoadingChart: Boolean,
+            activeSymbol: String,
+            activeTimeframe: String,
+            targetSymbol: String,
+            targetTimeframe: String,
+            cachedSnapshot: TelemetrySnapshot?,
+            allowWhileLoading: Boolean = false
+        ): Boolean {
+            if (isLoadingChart && !allowWhileLoading) return false
+            if (!activeSymbol.equals(targetSymbol, ignoreCase = true)) return false
+            if (!activeTimeframe.equals(targetTimeframe, ignoreCase = true)) return false
+            val base = cachedSnapshot ?: return false
+            return base.row.symbol.equals(targetSymbol, ignoreCase = true) &&
+                base.row.timeframe.equals(targetTimeframe, ignoreCase = true)
+        }
+
+        /**
+         * Evaluates a session into a V5.2 [ScannerRowState]: computes `latestClosedBarCloseTimeMs`
+         * once per evaluation, previews polarity context (`currentPolarity`, `polarityAgeBars`)
+         * before calling [FlowConsensusEngine.evaluate] with closed-bar `nowMs`, and commits
+         * hysteresis via [ScannerEvaluator.buildRowState] using the same monotonic closed-bar clock.
+         */
+        internal fun evaluateSessionRow(
+            session: SymbolSession,
+            symbol: String,
+            tfStr: String,
+            nowMs: Long,
+            hysteresisTracker: StageHysteresisTracker,
+            oiStreakTracker: OiDeltaStreakTracker,
+            explicitClosedCandle: KlineCandle? = null
+        ): ScannerRowState {
+            val klines = session.klines
+            val smpe = SmpeEngine.evaluate(session, nowMs)
+            val ofState = OrderFlowWyckoffEngine.evaluate(session, tfStr)
+            val oiState = OiFlowRegimeEngine.evaluate(session, tfStr, smpe, ofState, nowMs)
+
+            val latestClosedCandle = explicitClosedCandle
+                ?: TelemetryDerivedMetrics.selectLatestClosedCandle(
+                    klines = klines,
+                    effectiveCapturedAtMs = nowMs,
+                    closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+                )
+            val latestClosedBarCloseTimeMs = latestClosedCandle?.closeTime
+            // Pin closed-bar metric cutoff strictly to explicitClosedCandle.closeTime when provided,
+            // otherwise use nowMs with CLOSE_SETTLE_MARGIN_MS (exact ScannerRuntime parity).
+            val closedMetricNowMs = if (explicitClosedCandle != null) {
+                explicitClosedCandle.closeTime + TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            } else {
+                nowMs
+            }
+
+            val (currentPolarity, previewPolarityAgeBars) = hysteresisTracker.previewPolarityContext(
+                symbol = symbol,
+                timeframe = tfStr,
+                latestClosedBarCloseTimeMs = latestClosedBarCloseTimeMs
+            )
+            val consensus = FlowConsensusEngine.evaluate(
+                session = session,
+                smpeState = smpe,
+                oiState = oiState,
+                ofState = ofState,
+                timeframe = tfStr,
+                nowMs = closedMetricNowMs,
+                polarityAgeBars = previewPolarityAgeBars,
+                currentPolarity = currentPolarity
+            )
+            val valt = ValtEngine.evaluate(session, tfStr)
+            val (baseRow, _) = ScannerEvaluator.buildRowState(
+                symbol = symbol,
+                timeframe = tfStr,
+                livePrice = session.livePrice.takeIf { it > 0.0 } ?: klines.lastOrNull()?.close ?: 0.0,
+                activeCandleOpen = session.activeCandleOpen,
+                priceChange24hPct = session.priceChange24hPct,
+                quoteVolume24h = session.quoteVolume24h,
+                isPinned = false,
+                card3 = smpe,
+                card6 = oiState,
+                card7 = ofState,
+                card8 = consensus,
+                valtState = valt,
+                recentKlines = klines,
+                hysteresisTracker = hysteresisTracker,
+                nowMs = nowMs,
+                latestClosedBarCloseTimeMs = latestClosedBarCloseTimeMs
+            )
+
+            val latestBar = klines.lastOrNull()
+            val elapsed = TelemetryDerivedMetrics.barElapsedRatio(
+                openTimeMs = latestBar?.openTime,
+                closeTimeMs = latestBar?.closeTime,
+                capturedAtMs = nowMs,
+                fallbackTfDurationMs = Timeframe.durationMsFor(tfStr)
+            )
+            val closedEffort = if (explicitClosedCandle != null) {
+                val closedIdx = klines.indexOfFirst { it.openTime == explicitClosedCandle.openTime }
+                val prior = if (closedIdx >= 20) klines.subList(closedIdx - 20, closedIdx) else emptyList()
+                if (prior.isNotEmpty()) {
+                    val avgVol = prior.map { it.volume }.average()
+                    if (avgVol > 0.0) explicitClosedCandle.volume / avgVol else null
+                } else TelemetryDerivedMetrics.closedEffortRatio(
+                    klines = klines,
+                    capturedAtMs = closedMetricNowMs,
+                    closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+                )
+            } else {
+                TelemetryDerivedMetrics.closedEffortRatio(
+                    klines = klines,
+                    capturedAtMs = nowMs,
+                    closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+                )
+            }
+            val maxClosedEffort20 = TelemetryDerivedMetrics.maxClosedEffortRatio20(
+                klines = klines,
+                capturedAtMs = closedMetricNowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+            val closedDelta = explicitClosedCandle?.let {
+                TelemetryDerivedMetrics.boundedNetDeltaPct(it.takerBuyBaseVolume, it.takerSellBaseVolume)
+            } ?: TelemetryDerivedMetrics.closedDeltaPct(
+                klines = klines,
+                capturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+            val effortPace = TelemetryDerivedMetrics.effortPace(ofState.debugState.effortRatio, elapsed)
+            val streak = oiStreakTracker.updateAndGet(symbol, tfStr, oiState.oiDeltaPercent)
+
+            return baseRow.copy(
+                barElapsedRatio = elapsed,
+                effortPace = effortPace,
+                closedEffortRatio = closedEffort,
+                maxClosedEffortRatio20 = maxClosedEffort20,
+                closedDeltaPct = closedDelta,
+                oiDeltaStreakScans = streak,
+                symbolCapturedAtMs = nowMs
+            )
+        }
     }
 
     @Volatile
@@ -415,12 +586,27 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
     fun switchMarket(symbol: String, timeframe: Timeframe) {
         val normSym = symbol.trim().uppercase(Locale.US)
         val tfStr = timeframe.apiValue
+        val prevState = _uiState.value
+        val prevSym = prevState.activeSymbol
+        val prevTfStr = prevState.activeTimeframe.apiValue
         val syncGen = marketSyncGeneration.incrementAndGet()
 
         marketSyncJob?.cancel()
         closedBarEvalJob?.cancel()
         tickConflation.clearPending()
         latestTelemetryBuffer.clearActive()
+        if (prevSym != normSym || prevTfStr != tfStr) {
+            if (prevSym != "BTCUSDT" || prevTfStr != tfStr || !prevState.includeBtcContext) {
+                hysteresisTracker.remove(prevSym, prevTfStr)
+            }
+            hysteresisTracker.remove(normSym, tfStr)
+            lastEvaluatedClosedOpenTimeMs.remove("$prevSym|$prevTfStr")
+            lastEvaluatedClosedOpenTimeMs.remove("$normSym|$tfStr")
+            if (prevTfStr != tfStr) {
+                hysteresisTracker.remove("BTCUSDT", prevTfStr)
+                hysteresisTracker.remove("BTCUSDT", tfStr)
+            }
+        }
         lastActiveRow = null
         lastMarkEventMs = 0L
         lastKlineLocalMs = 0L
@@ -516,6 +702,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
             synchronized(session) {
                 if (session.activeTimeframe != tfStr) {
                     session.clearForTimeframeSwitch(tfStr)
+                    hysteresisTracker.remove(symbol, tfStr)
                 }
                 val prevTrailing = session.klines.lastOrNull()
                 val prevSessionLivePrice = session.livePrice
@@ -592,9 +779,31 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                 lastBtcContext = null
             }
 
-            val closedCandleFromRest = klinesSnapshot.dropLast(1).lastOrNull()
-            val row = evaluateSessionRow(session, symbol, tfStr, nowMs, explicitClosedCandle = closedCandleFromRest)
-            if (_uiState.value.activeSymbol != symbol || _uiState.value.activeTimeframe != timeframe) return
+            val evalKey = "$symbol|$tfStr"
+            val confirmedClosedOpenBeforeEval = lastEvaluatedClosedOpenTimeMs[evalKey]
+            val settledClosedForEval = TelemetryDerivedMetrics.selectLatestClosedCandle(
+                klines = klinesSnapshot,
+                effectiveCapturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+            val effectiveClosedForEval = resolveEffectiveClosedCandle(
+                klines = klinesSnapshot,
+                nowMs = nowMs,
+                lastConfirmedClosedOpenTimeMs = confirmedClosedOpenBeforeEval
+            )
+            val wsPreservedClosedCandle = if (effectiveClosedForEval != null &&
+                (settledClosedForEval == null || effectiveClosedForEval.closeTime > settledClosedForEval.closeTime)
+            ) {
+                effectiveClosedForEval
+            } else {
+                null
+            }
+
+            val row = evaluateSessionRow(session, symbol, tfStr, nowMs, explicitClosedCandle = wsPreservedClosedCandle)
+            if (marketSyncGeneration.get() != syncGeneration ||
+                _uiState.value.activeSymbol != symbol ||
+                _uiState.value.activeTimeframe != timeframe
+            ) return
             lastActiveRow = row
             if (symbol == "BTCUSDT" && _uiState.value.includeBtcContext) {
                 lastBtcContext = MarketContextSnapshot(
@@ -620,10 +829,14 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                     premiumIndex = session.premiumIndex,
                     latestConfirmedStage = row.confirmedStage,
                     latestIsChoppy = row.isChoppy,
-                    settings = settings
+                    settings = settings,
+                    latestPolarityAgeBars = row.polarityAgeBars
                 )
             }
-            if (_uiState.value.activeSymbol != symbol || _uiState.value.activeTimeframe != timeframe) return
+            if (marketSyncGeneration.get() != syncGeneration ||
+                _uiState.value.activeSymbol != symbol ||
+                _uiState.value.activeTimeframe != timeframe
+            ) return
 
             // If a WS bar rollover landed while BarAlignedTelemetrySeriesBuilder ran off-thread,
             // rebuild once with the newer session klines so this REST poll never drops the new bar.
@@ -642,21 +855,30 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                         premiumIndex = session.premiumIndex,
                         latestConfirmedStage = row.confirmedStage,
                         latestIsChoppy = row.isChoppy,
-                        settings = _uiState.value.indicatorSettings
+                        settings = _uiState.value.indicatorSettings,
+                        latestPolarityAgeBars = row.polarityAgeBars
                     )
                 }
-                if (_uiState.value.activeSymbol != symbol || _uiState.value.activeTimeframe != timeframe) return
+                if (marketSyncGeneration.get() != syncGeneration ||
+                    _uiState.value.activeSymbol != symbol ||
+                    _uiState.value.activeTimeframe != timeframe
+                ) return
             }
 
-            val explicitClosed = chartBundle.candles.dropLast(1).lastOrNull()
+            val explicitClosed = resolveEffectiveClosedCandle(
+                klines = chartBundle.candles,
+                nowMs = nowMs,
+                lastConfirmedClosedOpenTimeMs = confirmedClosedOpenBeforeEval
+            ) ?: chartBundle.candles.dropLast(1).lastOrNull()
             val snapshot = buildSnapshot(session, row, chartBundle, nowMs, explicitClosedCandle = explicitClosed)
-            latestTelemetryBuffer.publish(snapshot)
-            if (wsLivePriceSeq.get() > wsPriceSeqAtMerge || wsMarkSeq.get() > wsMarkSeqAtMerge) {
+            val published = latestTelemetryBuffer.publishIfNotRegressing(snapshot)
+            if (published && (wsLivePriceSeq.get() > wsPriceSeqAtMerge || wsMarkSeq.get() > wsMarkSeqAtMerge)) {
                 refreshActiveTelemetryBufferLive(
                     symbol = symbol,
                     tfStr = tfStr,
                     livePrice = session.livePrice.takeIf { it > 0.0 },
-                    nowMs = System.currentTimeMillis()
+                    nowMs = System.currentTimeMillis(),
+                    allowWhileLoading = true
                 )
             }
 
@@ -671,7 +893,6 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             if (explicitClosed != null) {
-                val evalKey = "$symbol|$tfStr"
                 val prevEval = lastEvaluatedClosedOpenTimeMs[evalKey] ?: -1L
                 if (explicitClosed.openTime > prevEval) {
                     lastEvaluatedClosedOpenTimeMs[evalKey] = explicitClosed.openTime
@@ -706,6 +927,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                         timeframe = tfStr,
                         newerWsPriceArrivedAfterMerge = newerWsPriceArrived
                     )
+                    val keepNewerTelemetry = keepExistingBundle || !published
                     it.copy(
                         isLoadingChart = false,
                         errorMessage = null,
@@ -716,7 +938,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                         fundingRatePct = if (newerWsMarkArrived) it.fundingRatePct else effectivePremiumIndex?.fundingRateDouble?.times(100.0),
                         chartBundle = effectiveBundle,
                         oiStatus = resolvedOiStatus,
-                        latestTelemetry = if (keepExistingBundle) it.latestTelemetry else snapshot,
+                        latestTelemetry = if (keepNewerTelemetry) it.latestTelemetry else snapshot,
                         btcContextStage = lastBtcContext?.btcConfirmedStage,
                         btcContextChange24h = lastBtcContext?.btcChange24hPct
                     )
@@ -877,14 +1099,22 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val tfAtLaunch = state.activeTimeframe
                 val tfStr = tfAtLaunch.apiValue
+                val syncGenAtLaunch = marketSyncGeneration.get()
                 val evalKey = "$activeSym|$tfStr"
                 val prevEval = lastEvaluatedClosedOpenTimeMs[evalKey] ?: -1L
                 if (closedCandleToEval != null && closedCandleToEval.openTime > prevEval) {
                     lastEvaluatedClosedOpenTimeMs[evalKey] = closedCandleToEval.openTime
                     closedBarEvalJob?.cancel()
                     closedBarEvalJob = viewModelScope.launch {
+                        if (marketSyncGeneration.get() != syncGenAtLaunch ||
+                            _uiState.value.activeSymbol != activeSym ||
+                            _uiState.value.activeTimeframe != tfAtLaunch
+                        ) return@launch
                         val row = evaluateSessionRow(session, activeSym, tfStr, nowMs, explicitClosedCandle = closedCandleToEval)
-                        if (_uiState.value.activeSymbol != activeSym || _uiState.value.activeTimeframe != tfAtLaunch) return@launch
+                        if (marketSyncGeneration.get() != syncGenAtLaunch ||
+                            _uiState.value.activeSymbol != activeSym ||
+                            _uiState.value.activeTimeframe != tfAtLaunch
+                        ) return@launch
                         lastActiveRow = row
                         val chartBundle = withContext(Dispatchers.Default) {
                             BarAlignedTelemetrySeriesBuilder.build(
@@ -896,15 +1126,22 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                                 premiumIndex = session.premiumIndex,
                                 latestConfirmedStage = row.confirmedStage,
                                 latestIsChoppy = row.isChoppy,
-                                settings = _uiState.value.indicatorSettings
+                                settings = _uiState.value.indicatorSettings,
+                                latestPolarityAgeBars = row.polarityAgeBars
                             )
                         }
-                        if (_uiState.value.activeSymbol != activeSym || _uiState.value.activeTimeframe != tfAtLaunch) return@launch
+                        if (marketSyncGeneration.get() != syncGenAtLaunch ||
+                            _uiState.value.activeSymbol != activeSym ||
+                            _uiState.value.activeTimeframe != tfAtLaunch
+                        ) return@launch
                         val closedSnap = buildSnapshot(session, row, chartBundle, nowMs, explicitClosedCandle = closedCandleToEval)
-                        latestTelemetryBuffer.publish(closedSnap)
+                        val published = latestTelemetryBuffer.publishIfNotRegressing(closedSnap)
                         harvester.onClosedBar(closedSnap)
                         _uiState.update {
-                            if (it.activeSymbol == activeSym && it.activeTimeframe == tfAtLaunch) {
+                            if (marketSyncGeneration.get() == syncGenAtLaunch &&
+                                it.activeSymbol == activeSym &&
+                                it.activeTimeframe == tfAtLaunch
+                            ) {
                                 val curLastOpen = it.chartBundle.candles.lastOrNull()?.openTime ?: -1L
                                 val newLastOpen = chartBundle.candles.lastOrNull()?.openTime ?: -1L
                                 if (curLastOpen > newLastOpen && it.chartBundle.candles.isNotEmpty()) {
@@ -923,7 +1160,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                                         livePrice = reconciledPrice,
                                         liveChartTick = reconciledTick,
                                         chartBundle = chartBundle,
-                                        latestTelemetry = closedSnap
+                                        latestTelemetry = if (published) closedSnap else it.latestTelemetry
                                     )
                                 }
                             } else it
@@ -938,13 +1175,27 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
         symbol: String,
         tfStr: String,
         livePrice: Double? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        allowWhileLoading: Boolean = false
     ) {
-        if (_uiState.value.activeSymbol != symbol) return
-        val base = latestTelemetryBuffer.readInstantForSymbol(symbol) ?: return
+        val ui = _uiState.value
+        val base = latestTelemetryBuffer.readInstantForSymbol(symbol)
+        if (!shouldRefreshActiveTelemetryBufferLive(
+                isLoadingChart = ui.isLoadingChart,
+                activeSymbol = ui.activeSymbol,
+                activeTimeframe = ui.activeTimeframe.apiValue,
+                targetSymbol = symbol,
+                targetTimeframe = tfStr,
+                cachedSnapshot = base,
+                allowWhileLoading = allowWhileLoading
+            )
+        ) {
+            return
+        }
+        val safeBase = base ?: return
         val session = sessionFor(symbol)
         val markTick = wsManager.getLatestMarkPriceTick(symbol)
-        val wsAge = if (lastMarkEventMs > 0L) (nowMs - lastMarkEventMs).coerceAtLeast(0L) else base.wsTickAgeMs
+        val wsAge = if (lastMarkEventMs > 0L) (nowMs - lastMarkEventMs).coerceAtLeast(0L) else safeBase.wsTickAgeMs
         val latestBar = session.klines.lastOrNull()
         val elapsed = TelemetryDerivedMetrics.barElapsedRatio(
             openTimeMs = latestBar?.openTime,
@@ -952,25 +1203,25 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
             capturedAtMs = nowMs,
             fallbackTfDurationMs = Timeframe.durationMsFor(tfStr)
         )
-        val updatedRow = base.row.copy(
-            livePrice = livePrice?.takeIf { it > 0.0 } ?: base.row.livePrice,
+        val updatedRow = safeBase.row.copy(
+            livePrice = livePrice?.takeIf { it > 0.0 } ?: safeBase.row.livePrice,
             priceChange24hPct = session.priceChange24hPct,
             quoteVolume24h = session.quoteVolume24h,
-            barElapsedRatio = elapsed ?: base.row.barElapsedRatio,
+            barElapsedRatio = elapsed ?: safeBase.row.barElapsedRatio,
             symbolCapturedAtMs = nowMs
         )
-        val updated = base.copy(
+        val updated = safeBase.copy(
             capturedAtMs = nowMs,
-            hasWsTick = markTick != null || base.hasWsTick,
+            hasWsTick = markTick != null || safeBase.hasWsTick,
             wsTickAgeMs = wsAge,
-            markPrice = markTick?.markPrice ?: session.premiumIndex?.markPriceDouble ?: base.markPrice,
-            indexPrice = markTick?.indexPrice ?: session.premiumIndex?.indexPriceDouble ?: base.indexPrice,
-            lastFundingRate = markTick?.lastFundingRate ?: session.premiumIndex?.fundingRateDouble ?: base.lastFundingRate,
-            nextFundingTimeMs = markTick?.nextFundingTimeMs ?: session.premiumIndex?.nextFundingTime ?: base.nextFundingTimeMs,
-            hasFundingRate = markTick?.hasFundingRate ?: (session.premiumIndex != null || base.hasFundingRate),
+            markPrice = markTick?.markPrice ?: session.premiumIndex?.markPriceDouble ?: safeBase.markPrice,
+            indexPrice = markTick?.indexPrice ?: session.premiumIndex?.indexPriceDouble ?: safeBase.indexPrice,
+            lastFundingRate = markTick?.lastFundingRate ?: session.premiumIndex?.fundingRateDouble ?: safeBase.lastFundingRate,
+            nextFundingTimeMs = markTick?.nextFundingTimeMs ?: session.premiumIndex?.nextFundingTime ?: safeBase.nextFundingTimeMs,
+            hasFundingRate = markTick?.hasFundingRate ?: (session.premiumIndex != null || safeBase.hasFundingRate),
             row = updatedRow
         )
-        latestTelemetryBuffer.publish(updated)
+        latestTelemetryBuffer.publishIfNotRegressing(updated)
     }
 
     private fun buildMinimalSnapshotForPosition(pos: PaperPosition): TelemetrySnapshot {
@@ -1027,64 +1278,15 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
         tfStr: String,
         nowMs: Long,
         explicitClosedCandle: KlineCandle? = null
-    ): ScannerRowState {
-        val smpe = SmpeEngine.evaluate(session, nowMs)
-        val ofState = OrderFlowWyckoffEngine.evaluate(session, tfStr)
-        val oiState = OiFlowRegimeEngine.evaluate(session, tfStr, smpe, ofState, nowMs)
-        val consensus = FlowConsensusEngine.evaluate(session, smpe, oiState, ofState, tfStr)
-        val valt = ValtEngine.evaluate(session, tfStr)
-        val (baseRow, _) = ScannerEvaluator.buildRowState(
-            symbol = symbol,
-            timeframe = tfStr,
-            livePrice = session.livePrice.takeIf { it > 0.0 } ?: session.klines.lastOrNull()?.close ?: 0.0,
-            activeCandleOpen = session.activeCandleOpen,
-            priceChange24hPct = session.priceChange24hPct,
-            quoteVolume24h = session.quoteVolume24h,
-            isPinned = false,
-            card3 = smpe,
-            card6 = oiState,
-            card7 = ofState,
-            card8 = consensus,
-            valtState = valt,
-            recentKlines = session.klines,
-            hysteresisTracker = hysteresisTracker,
-            nowMs = nowMs
-        )
-
-        val latestBar = session.klines.lastOrNull()
-        val elapsed = TelemetryDerivedMetrics.barElapsedRatio(
-            openTimeMs = latestBar?.openTime,
-            closeTimeMs = latestBar?.closeTime,
-            capturedAtMs = nowMs,
-            fallbackTfDurationMs = Timeframe.durationMsFor(tfStr)
-        )
-        val closedEffort = if (explicitClosedCandle != null) {
-            val closedIdx = session.klines.indexOfFirst { it.openTime == explicitClosedCandle.openTime }
-            val prior = if (closedIdx >= 20) session.klines.subList(closedIdx - 20, closedIdx) else emptyList()
-            if (prior.isNotEmpty()) {
-                val avgVol = prior.map { it.volume }.average()
-                if (avgVol > 0.0) explicitClosedCandle.volume / avgVol else null
-            } else TelemetryDerivedMetrics.closedEffortRatio(session.klines, nowMs)
-        } else {
-            TelemetryDerivedMetrics.closedEffortRatio(session.klines, nowMs)
-        }
-        val maxClosedEffort20 = TelemetryDerivedMetrics.maxClosedEffortRatio20(session.klines, nowMs)
-        val closedDelta = explicitClosedCandle?.let {
-            TelemetryDerivedMetrics.boundedNetDeltaPct(it.takerBuyBaseVolume, it.takerSellBaseVolume)
-        } ?: TelemetryDerivedMetrics.closedDeltaPct(session.klines, nowMs)
-        val effortPace = TelemetryDerivedMetrics.effortPace(ofState.debugState.effortRatio, elapsed)
-        val streak = oiStreakTracker.updateAndGet(symbol, tfStr, oiState.oiDeltaPercent)
-
-        return baseRow.copy(
-            barElapsedRatio = elapsed,
-            effortPace = effortPace,
-            closedEffortRatio = closedEffort,
-            maxClosedEffortRatio20 = maxClosedEffort20,
-            closedDeltaPct = closedDelta,
-            oiDeltaStreakScans = streak,
-            symbolCapturedAtMs = nowMs
-        )
-    }
+    ): ScannerRowState = evaluateSessionRow(
+        session = session,
+        symbol = symbol,
+        tfStr = tfStr,
+        nowMs = nowMs,
+        hysteresisTracker = hysteresisTracker,
+        oiStreakTracker = oiStreakTracker,
+        explicitClosedCandle = explicitClosedCandle
+    )
 
     private fun buildSnapshot(
         session: SymbolSession,
@@ -1095,6 +1297,11 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
     ): TelemetrySnapshot {
         val klines = bundle.candles
         val closedCandle = explicitClosedCandle
+            ?: TelemetryDerivedMetrics.selectLatestClosedCandle(
+                klines = klines,
+                effectiveCapturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
             ?: klines.dropLast(1).lastOrNull()
             ?: klines.last()
         val latestClosedIsLast = closedCandle.openTime == klines.lastOrNull()?.openTime
@@ -1137,8 +1344,15 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun toggleRavv() = _uiState.update { it.copy(showRavv = !it.showRavv) }
     fun toggleRavvBarColors() = _uiState.update { it.copy(showRavvBarColors = !it.showRavvBarColors) }
+    fun toggleIndicatorAxisPills() = _uiState.update { it.copy(showIndicatorAxisPills = !it.showIndicatorAxisPills) }
     fun toggleBtcContext() {
-        _uiState.update { it.copy(includeBtcContext = !it.includeBtcContext) }
+        val nextEnabled = !_uiState.value.includeBtcContext
+        val currentState = _uiState.value
+        if (!nextEnabled && currentState.activeSymbol != "BTCUSDT") {
+            hysteresisTracker.remove("BTCUSDT", currentState.activeTimeframe.apiValue)
+            lastBtcContext = null
+        }
+        _uiState.update { it.copy(includeBtcContext = nextEnabled) }
         val st = _uiState.value
         val syncGen = marketSyncGeneration.get()
         viewModelScope.launch { syncTelemetryOnce(st.activeSymbol, st.activeTimeframe, isInitial = false, syncGeneration = syncGen) }
@@ -1166,7 +1380,8 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                     premiumIndex = session.premiumIndex,
                     latestConfirmedStage = row.confirmedStage,
                     latestIsChoppy = row.isChoppy,
-                    settings = settings
+                    settings = settings,
+                    latestPolarityAgeBars = row.polarityAgeBars
                 )
             }
             if (_uiState.value.activeSymbol == st.activeSymbol && _uiState.value.activeTimeframe == st.activeTimeframe) {
@@ -1189,6 +1404,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
         val st = _uiState.value
         val marketPrice = st.markPrice?.takeIf { it > 0.0 } ?: st.livePrice
         val symSnapshot = latestTelemetryBuffer.readInstantForSymbol(st.activeSymbol)
+            ?.takeIf { it.row.timeframe.equals(st.activeTimeframe.apiValue, ignoreCase = true) }
         if (st.isLoadingChart || marketPrice <= 0.0 || symSnapshot == null) {
             val reason = "Waiting for ${st.activeSymbol} market data…"
             _uiState.update { it.copy(statusMessage = "Rejected: $reason") }

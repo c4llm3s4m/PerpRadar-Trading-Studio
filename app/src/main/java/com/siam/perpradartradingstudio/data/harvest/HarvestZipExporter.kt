@@ -68,6 +68,7 @@ object HarvestZipExporter {
         val manifest = StudioHarvestManifest(
             schemaVersion = StudioHarvestSchema.PERP_RADAR_SCHEMA_VERSION,
             studioSchemaVersion = StudioHarvestSchema.STUDIO_SCHEMA_VERSION,
+            calculatorTag = StudioHarvestManifest.DEFAULT_CALCULATOR_TAG,
             baselineHeaderFingerprint = StudioHarvestSchema.baselineHeaderFingerprint,
             tradeEventsHeaderFingerprint = StudioHarvestSchema.tradeEventsHeaderFingerprint,
             createdAtMs = nowMs,
