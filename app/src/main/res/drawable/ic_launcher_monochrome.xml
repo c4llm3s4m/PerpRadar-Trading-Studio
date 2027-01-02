@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-tone PerpRadar glyph for Android 13+ themed icons (system applies the tint). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#FF000000"
+        android:fillAlpha="0.35"
+        android:pathData="M54,54 L54,23 A31,31 0 0,1 80.85,38.5 Z" />
+    <path
+        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z"
+        android:strokeWidth="2"
+        android:strokeColor="#FF000000" />
+    <path
+        android:pathData="M54,33 A21,21 0 1,1 53.99,33 Z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#FF000000"
+        android:strokeAlpha="0.6" />
+    <path
+        android:pathData="M54,54 L80.85,38.5 M42,51v21 M54,42v26 M66,33v25"
+        android:strokeWidth="1.6"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M38.7,55h6.6v13h-6.6z M50.7,46h6.6v17h-6.6z M62.7,37h6.6v15h-6.6z M76.5,41m-2.6,0a2.6,2.6 0,1 1,5.2 0a2.6,2.6 0,1 1,-5.2 0" />
+</vector>
