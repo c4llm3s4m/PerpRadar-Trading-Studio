@@ -15,12 +15,13 @@ object RawIntensityEngine {
     ): List<RawIntensityPoint> {
         if (candles.isEmpty()) return emptyList()
 
-        val mode = settings.rawVolSource
-        val period = settings.rawValtPeriod.coerceAtLeast(1)
-        val minFloor = settings.rawMinFloorPct
-        val highTarget = settings.rawHighTargetPct
-        val spikeMult = settings.rawSpikeMult
-        val dropMult = settings.rawDropMult
+        val safe = settings.validated()
+        val mode = safe.rawVolSource
+        val period = safe.rawValtPeriod
+        val minFloor = safe.rawMinFloorPct
+        val highTarget = safe.rawHighTargetPct
+        val spikeMult = safe.rawSpikeMult
+        val dropMult = safe.rawDropMult
 
         val rawMoves = candles.map { ValtEngine.rawMovePct(it, mode) }
         val smas = WilderDmi.sma(rawMoves, period)

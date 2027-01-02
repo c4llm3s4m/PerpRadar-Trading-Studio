@@ -1,5 +1,6 @@
 package com.siam.perpradartradingstudio.ui.chart
 
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -19,28 +20,38 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.siam.perpradartradingstudio.data.model.AlignedPaneBar
+import com.siam.perpradartradingstudio.data.model.ChartAxisTimezone
 import com.siam.perpradartradingstudio.data.model.ChartIndicatorBundle
+import com.siam.perpradartradingstudio.data.model.ChartPaneSettings
 import com.siam.perpradartradingstudio.data.model.IndicatorSettings
 import com.siam.perpradartradingstudio.data.model.Pane2Mode
 import com.siam.perpradartradingstudio.data.model.Pane3Mode
@@ -76,23 +87,21 @@ private object StudioChartColors {
     val CrosshairLine = Color(0xCC94A3B8)
     val CrosshairPillBg = Color(0xFF334155)
     val CrosshairPillText = Color(0xFFFFFFFF)
+    val CrosshairDeltaPos = Color(0xFF6EE7B7)
+    val CrosshairDeltaNeg = Color(0xFFFCA5A5)
+    val QuickOrderBg = Color(0xFF2B3D54)
+    val QuickOrderBorder = Color(0xFF60A5FA)
+    val HudCardBg = Color(0xDE161A22)
+    val HudCardBorder = Color(0xFF3B475C)
+    val HudLabelMuted = Color(0xFF94A3B8)
+    val RangeBadgePosBg = Color(0xEB103824)
+    val RangeBadgeNegBg = Color(0xEB45161B)
     val PillDarkText = Color(0xFF0E1117)
     val Sky = Color(0xFF38BDF8)
     val Gold = Color(0xFFFFB300)
     val Purple = Color(0xFFA855F7)
     val Orange = Color(0xFFFF9800)
     val GreenBright = Color(0xFF00E676)
-    val Lime = Color(0xFFB2FF59)
-    val Yellow = Color(0xFFFFEB3B)
-
-    // RAVV right-axis pill colors matching drawRavvOverlay band hexes
-    val RavvVwap = Color(0xFFFFFFFF)
-    val RavvUpper1 = Color(0xFFFFAA00)
-    val RavvUpper2 = Color(0xFFFF5500)
-    val RavvUpper3 = Color(0xFFFF0000)
-    val RavvLower1 = Color(0xFF00FFAA)
-    val RavvLower2 = Color(0xFF00E6FF)
-    val RavvLower3 = Color(0xFF0055FF)
 }
 
 private data class RightAxisStyle(
@@ -127,7 +136,27 @@ private data class PreparedSubPanePill(
     val bottom: Float get() = top + height
 }
 
+/**
+ * Mutable per-frame pane geometry & scale holder shared cleanly between the Canvas draw pass
+ * and the long-lived `pointerInput(Unit)` gesture handler without triggering recomposition.
+ */
+private class ChartLayoutMetrics {
+    var usableH: Float = 100f
+    var plotW: Float = 100f
+    var main: PaneScaleMetrics = PaneScaleMetrics(CrosshairPane.MAIN, 0f, 100f, 0f, 100f, 0.0, 1.0)
+    var volume: PaneScaleMetrics = PaneScaleMetrics(CrosshairPane.VOLUME)
+    var pane2: PaneScaleMetrics = PaneScaleMetrics(CrosshairPane.PANE_2)
+    var pane3: PaneScaleMetrics = PaneScaleMetrics(CrosshairPane.PANE_3)
+    var pane2HeaderRect: Rect? = null
+    var pane3HeaderRect: Rect? = null
+    var quickOrderBadgeCenter: Offset? = null
+    var quickOrderBadgeRadiusPx: Float = 0f
+
+    fun allPanes(): List<PaneScaleMetrics> = listOf(main, volume, pane2, pane3)
+}
+
 private const val CROSSHAIR_LONG_PRESS_MS = 200L
+private const val EDGE_SCROLL_TICK_MS = 32L
 
 /**
  * Pure Jetpack Compose DPR-scaled multi-pane Canvas trading chart ported from DMIATRL2.
@@ -155,15 +184,27 @@ fun TradingChartCanvas(
     pane3Mode: Pane3Mode,
     indicatorSettings: IndicatorSettings,
     oiStatus: OiAvailabilityStatus,
+    chartPaneSettings: ChartPaneSettings = ChartPaneSettings(),
     showIndicatorAxisPills: Boolean = true,
     priceLines: List<HorizontalPriceLine> = emptyList(),
     tradeMarkers: List<TradeChartMarker> = emptyList(),
     crosshairOpenTimeMs: Long? = null,
     crosshairPrice: Double? = null,
+    crosshairPane: CrosshairPane = CrosshairPane.MAIN,
+    crosshairSubPaneValue: Double? = null,
     crosshairMagnetEnabled: Boolean = false,
+    crosshairLockEnabled: Boolean = false,
+    measureModeEnabled: Boolean = false,
+    measureRange: ChartMeasureRange? = null,
+    livePrice: Double? = null,
     returnToLatestToken: Int = 0,
+    clearAnnotationsToken: Int = 0,
     countdownText: String? = null,
-    onCrosshairChanged: (Long?, Double?) -> Unit = { _, _ -> },
+    onCrosshairChanged: (openTimeMs: Long?, price: Double?, pane: CrosshairPane, subPaneValue: Double?) -> Unit = { _, _, _, _ -> },
+    onMeasureRangeChanged: (ChartMeasureRange?) -> Unit = {},
+    onPendingMeasureChanged: (Boolean) -> Unit = {},
+    onQuickOrderBadgeTapped: (price: Double, anchorPx: Offset) -> Unit = { _, _ -> },
+    onPaneHeaderTapped: (CrosshairPane) -> Unit = {},
     onPriceLineDragged: (id: String, newPrice: Double) -> Unit = { _, _ -> },
     onPriceLineDragEnd: (id: String, finalPrice: Double) -> Unit = { _, _ -> },
     onScrolledAwayChanged: (Boolean) -> Unit = {},
@@ -171,6 +212,7 @@ fun TradingChartCanvas(
 ) {
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
+    val hapticFeedback = LocalHapticFeedback.current
     val minPriceAxisW = with(density) { 72.dp.toPx() }
     val axisExtraRightPadPx = with(density) { 4.dp.toPx() }
     val timeAxisH = with(density) { 20.dp.toPx() }
@@ -185,6 +227,13 @@ fun TradingChartCanvas(
     }
     val dragHitThresholdPx = with(density) { 16.dp.toPx() }
     val handleGrabZoneW = with(density) { 88.dp.toPx() }
+    val edgeScrollZonePx = with(density) { 24.dp.toPx() }
+    val quickOrderOffsetXPx = with(density) { 22.dp.toPx() }
+    val quickOrderBadgeRadiusPx = with(density) { 10.dp.toPx() }
+    val quickOrderHitRadiusPx = with(density) { 22.dp.toPx() }
+    val hudTopOffsetPx = with(density) { (26f * max(1f, fontScale)).dp.toPx() }
+    val hudMarginPx = with(density) { 8.dp.toPx() }
+    val hudHysteresisPx = with(density) { 14.dp.toPx() }
     val pillPadH = with(density) { 4.dp.toPx() }
     val pillPadV = with(density) { 2.dp.toPx() }
     val pillCornerPx = with(density) { 2.dp.toPx() }
@@ -202,10 +251,30 @@ fun TradingChartCanvas(
     var draggingLineId by remember { mutableStateOf<String?>(null) }
     var draggingPreviewPrice by remember { mutableDoubleStateOf(0.0) }
 
+    // Pending 1st tap anchor for two-tap RANGE / Measure mode
+    var pendingMeasureAnchor by remember { mutableStateOf<Pair<Long, Double>?>(null) }
+
+    // Non-snapshot side holder for HUD horizontal flip hysteresis (avoids recomposition inside draw)
+    val lastHudSideHolder = remember { arrayOf<HudHorizontalSide?>(null) }
+
     LaunchedEffect(returnToLatestToken) {
         if (returnToLatestToken > 0) {
             scrollRightOffsetBars = 2f
             onScrolledAwayChanged(false)
+        }
+    }
+
+    LaunchedEffect(clearAnnotationsToken) {
+        if (clearAnnotationsToken > 0) {
+            pendingMeasureAnchor = null
+            onPendingMeasureChanged(false)
+        }
+    }
+
+    LaunchedEffect(measureModeEnabled) {
+        if (!measureModeEnabled && pendingMeasureAnchor != null) {
+            pendingMeasureAnchor = null
+            onPendingMeasureChanged(false)
         }
     }
 
@@ -218,15 +287,26 @@ fun TradingChartCanvas(
 
     val curCandles by rememberUpdatedState(candles)
     val curCrosshairTs by rememberUpdatedState(crosshairOpenTimeMs)
+    val curCrosshairPrice by rememberUpdatedState(crosshairPrice)
+    val curCrosshairPane by rememberUpdatedState(crosshairPane)
     val curMagnet by rememberUpdatedState(crosshairMagnetEnabled)
+    val curCrosshairLock by rememberUpdatedState(crosshairLockEnabled)
+    val curMeasureMode by rememberUpdatedState(measureModeEnabled)
     val curPriceLines by rememberUpdatedState(priceLines)
     val curOnCrosshair by rememberUpdatedState(onCrosshairChanged)
+    val curOnMeasureRange by rememberUpdatedState(onMeasureRangeChanged)
+    val curOnPendingMeasure by rememberUpdatedState(onPendingMeasureChanged)
+    val curOnQuickOrderTap by rememberUpdatedState(onQuickOrderBadgeTapped)
+    val curOnPaneHeaderTapped by rememberUpdatedState(onPaneHeaderTapped)
     val curOnLineDragged by rememberUpdatedState(onPriceLineDragged)
     val curOnLineDragEnd by rememberUpdatedState(onPriceLineDragEnd)
     val curOnScrolledAway by rememberUpdatedState(onScrolledAwayChanged)
+    val curHaptic by rememberUpdatedState(hapticFeedback)
+    val headerHitMinHeightPx = with(density) { 28.dp.toPx() }
+    val headerHitPadPx = with(density) { 10.dp.toPx() }
 
-    // Latest layout metrics shared cleanly with gesture handler: [minP, maxP, mainTop, mainH, usableH]
-    val layoutMetrics = remember { doubleArrayOf(0.0, 1.0, 0.0, 100.0, 100.0) }
+    // Latest per-pane layout & scale metrics shared cleanly with gesture handler
+    val layoutMetrics = remember { ChartLayoutMetrics() }
 
     val axisStyle = remember {
         TextStyle(color = StudioChartColors.AxisText, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
@@ -261,8 +341,54 @@ fun TradingChartCanvas(
             fontFamily = FontFamily.Monospace
         )
     }
-    val timeFmt = remember {
-        SimpleDateFormat("MM-dd HH:mm", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+    val crosshairDeltaPosStyle = remember {
+        TextStyle(
+            color = StudioChartColors.CrosshairDeltaPos,
+            fontSize = 7.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+    val crosshairDeltaNegStyle = remember {
+        TextStyle(
+            color = StudioChartColors.CrosshairDeltaNeg,
+            fontSize = 7.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+    val hudTextStyle = remember {
+        TextStyle(
+            color = Color(0xFFF1F5F9),
+            fontSize = 8.5.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+    val rangeBadgePrimaryStyle = remember {
+        TextStyle(
+            color = Color.White,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+    val rangeBadgeSecondaryStyle = remember {
+        TextStyle(
+            color = Color(0xFFE2E8F0),
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+    val axisTimeZone = remember(chartPaneSettings.axisTimezone) {
+        if (chartPaneSettings.axisTimezone == ChartAxisTimezone.UTC) {
+            TimeZone.getTimeZone("UTC")
+        } else {
+            TimeZone.getDefault()
+        }
+    }
+    val timeFmt = remember(axisTimeZone) {
+        SimpleDateFormat("MM-dd HH:mm", Locale.US).apply { timeZone = axisTimeZone }
     }
     val reusableDate = remember { Date() }
 
@@ -278,7 +404,13 @@ fun TradingChartCanvas(
         val subPaneSampleW = textMeasurer.measure("+100.0%", axisStyle, maxLines = 1, softWrap = false).size.width.toFloat()
         val pillSample = if (hasPriceLines) "EN $samplePriceDigits" else samplePriceDigits
         val pillW = textMeasurer.measure(pillSample, axisPillStyleLight, maxLines = 1, softWrap = false).size.width.toFloat()
-        val crosshairW = textMeasurer.measure(samplePriceDigits, pillStyle, maxLines = 1, softWrap = false).size.width.toFloat()
+        val crosshairW = max(
+            max(
+                textMeasurer.measure(samplePriceDigits, pillStyle, maxLines = 1, softWrap = false).size.width.toFloat(),
+                textMeasurer.measure("+0.0085%", pillStyle, maxLines = 1, softWrap = false).size.width.toFloat()
+            ),
+            textMeasurer.measure("+100.00%", crosshairDeltaPosStyle, maxLines = 1, softWrap = false).size.width.toFloat()
+        )
         val neededTickW = max(tickW, subPaneSampleW) + axisLabelPadX + pillRightMarginPx + axisExtraRightPadPx
         val neededPillW = max(
             pillW + axisDividerStrokePx + pillTextPadX * 2f + pillRightMarginPx,
@@ -300,34 +432,138 @@ fun TradingChartCanvas(
                     val touchSlop = viewConfiguration.touchSlop
                     val activePriceAxisW = min(curDesiredPriceAxisW, size.width * 0.34f).coerceAtLeast(1f)
                     val plotW = (size.width - activePriceAxisW).coerceAtLeast(10f)
-                    val usableH = layoutMetrics[4].toFloat().coerceAtLeast(60f)
-                    val mainTop = layoutMetrics[2].toFloat()
-                    val mainH = layoutMetrics[3].toFloat().coerceAtLeast(10f)
-                    val minPAtDown = layoutMetrics[0]
-                    val maxPAtDown = layoutMetrics[1]
+                    val usableH = layoutMetrics.usableH.coerceAtLeast(60f)
+                    val mainMetricsAtDown = layoutMetrics.main
+                    val mainTop = mainMetricsAtDown.paneTop
+                    val mainH = mainMetricsAtDown.paneH.coerceAtLeast(10f)
+                    val minPAtDown = mainMetricsAtDown.minVal
+                    val maxPAtDown = mainMetricsAtDown.maxVal
 
-                    fun emitCrosshairAt(pos: Offset) {
+                    var lastSnappedOpenTimeMs: Long? = null
+
+                    fun emitCrosshairAt(
+                        pos: Offset,
+                        triggerStepHaptic: Boolean,
+                        clampToBounds: Boolean = true
+                    ) {
                         val list = curCandles
-                        val idx = ChartCrosshairMath.mapTouchToCandleIndex(
-                            touchX = pos.x,
-                            touchY = pos.y,
-                            plotW = plotW,
-                            usableH = usableH,
-                            barWidthPx = barWidthPx,
-                            scrollRightOffsetBars = scrollRightOffsetBars,
-                            candleCount = list.size
-                        ) ?: return
+                        val clampedX = pos.x.coerceIn(0f, plotW)
+                        val clampedY = pos.y.coerceIn(0f, usableH)
+                        val idx = if (clampToBounds) {
+                            ChartCrosshairMath.mapScrubTouchToCandleIndex(
+                                touchX = clampedX,
+                                touchY = clampedY,
+                                plotW = plotW,
+                                usableH = usableH,
+                                barWidthPx = barWidthPx,
+                                scrollRightOffsetBars = scrollRightOffsetBars,
+                                candleCount = list.size
+                            )
+                        } else {
+                            ChartCrosshairMath.mapTouchToCandleIndex(
+                                touchX = clampedX,
+                                touchY = clampedY,
+                                plotW = plotW,
+                                usableH = usableH,
+                                barWidthPx = barWidthPx,
+                                scrollRightOffsetBars = scrollRightOffsetBars,
+                                candleCount = list.size
+                            )
+                        } ?: return
                         val c = list[idx]
+                        val mainM = layoutMetrics.main
+                        val detectedPane = ChartCrosshairMath.detectCrosshairPane(clampedY, layoutMetrics.allPanes())
+                        val hitPane = ChartCrosshairMath.resolveCrosshairTargetPane(detectedPane, mainM)
+                        val price: Double?
+                        val subVal: Double?
+                        if (hitPane.pane == CrosshairPane.MAIN) {
+                            price = ChartCrosshairMath.resolveCrosshairPrice(
+                                touchY = clampedY,
+                                mainTop = mainM.paneTop,
+                                mainH = mainM.paneH,
+                                minP = mainM.minVal,
+                                maxP = mainM.maxVal,
+                                candle = c,
+                                magnetEnabled = curMagnet
+                            )
+                            subVal = null
+                        } else {
+                            price = c.close.takeIf { it.isFinite() && it > 0.0 }
+                            subVal = ChartCrosshairMath.valueForSubPaneY(clampedY, hitPane)
+                        }
+                        if (triggerStepHaptic && lastSnappedOpenTimeMs != null && c.openTimeMs != lastSnappedOpenTimeMs) {
+                            curHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        lastSnappedOpenTimeMs = c.openTimeMs
+                        curOnCrosshair(c.openTimeMs, price, hitPane.pane, subVal)
+                    }
+
+                    fun resolveMainMeasurePoint(
+                        pos: Offset,
+                        clampToBounds: Boolean = true
+                    ): Triple<Int, Long, Double>? {
+                        val list = curCandles
+                        val clampedX = pos.x.coerceIn(0f, plotW)
+                        val clampedY = pos.y.coerceIn(0f, usableH)
+                        val idx = if (clampToBounds) {
+                            ChartCrosshairMath.mapScrubTouchToCandleIndex(
+                                touchX = clampedX,
+                                touchY = clampedY,
+                                plotW = plotW,
+                                usableH = usableH,
+                                barWidthPx = barWidthPx,
+                                scrollRightOffsetBars = scrollRightOffsetBars,
+                                candleCount = list.size
+                            )
+                        } else {
+                            ChartCrosshairMath.mapTouchToCandleIndex(
+                                touchX = clampedX,
+                                touchY = clampedY,
+                                plotW = plotW,
+                                usableH = usableH,
+                                barWidthPx = barWidthPx,
+                                scrollRightOffsetBars = scrollRightOffsetBars,
+                                candleCount = list.size
+                            )
+                        } ?: return null
+                        val c = list[idx]
+                        val mainM = layoutMetrics.main
+                        val clampedMainY = clampedY.coerceIn(mainM.paneTop, mainM.paneBottom)
                         val price = ChartCrosshairMath.resolveCrosshairPrice(
-                            touchY = pos.y,
-                            mainTop = mainTop,
-                            mainH = mainH,
-                            minP = layoutMetrics[0],
-                            maxP = layoutMetrics[1],
+                            touchY = clampedMainY,
+                            mainTop = mainM.paneTop,
+                            mainH = mainM.paneH,
+                            minP = mainM.minVal,
+                            maxP = mainM.maxVal,
                             candle = c,
                             magnetEnabled = curMagnet
+                        ) ?: return null
+                        return Triple(idx, c.openTimeMs, price)
+                    }
+
+                    fun applyEdgeAutoScroll(nowUptimeMs: Long, lastTickUptimeMs: Long, posX: Float): Boolean {
+                        val list = curCandles
+                        if (list.isEmpty()) return false
+                        val rawBars = ChartCrosshairMath.computeEdgeAutoScrollBars(
+                            touchX = posX,
+                            plotW = plotW,
+                            edgeZonePx = edgeScrollZonePx,
+                            maxBarsPerTick = 0.65f
                         )
-                        curOnCrosshair(c.openTimeMs, price)
+                        if (rawBars == 0f) return false
+                        val elapsedScale = (nowUptimeMs - lastTickUptimeMs).coerceIn(1L, 64L).toFloat() /
+                            EDGE_SCROLL_TICK_MS.toFloat()
+                        val delta = rawBars * elapsedScale
+                        val visibleBars = (plotW / barWidthPx).coerceAtLeast(1f)
+                        val hardMinOffset = -(list.size - 5).coerceAtLeast(2).toFloat()
+                        val leftEdgeStopOffset = (visibleBars - (list.size - 1)).coerceAtLeast(hardMinOffset)
+                        val minLeftOffset = min(scrollRightOffsetBars, leftEdgeStopOffset)
+                        val maxRightOffset = max(scrollRightOffsetBars, 2f)
+                        val next = (scrollRightOffsetBars + delta).coerceIn(minLeftOffset, maxRightOffset)
+                        if (abs(next - scrollRightOffsetBars) < 1e-4f) return false
+                        scrollRightOffsetBars = next
+                        curOnScrolledAway(scrollRightOffsetBars < -2.5f)
+                        return true
                     }
 
                     fun handleTransform(panX: Float, zoom: Float) {
@@ -339,6 +575,243 @@ fun TradingChartCanvas(
                         val minOffset = -(list.size - 5).coerceAtLeast(2).toFloat()
                         scrollRightOffsetBars = (scrollRightOffsetBars - deltaBars).coerceIn(minOffset, 20f)
                         curOnScrolledAway(scrollRightOffsetBars < -2.5f)
+                    }
+
+                    // Priority 0: `+` Quick-Order badge tap in Main pane (generous tablet hit radius)
+                    val quickBadgeCenter = layoutMetrics.quickOrderBadgeCenter
+                    val activeMainPrice = curCrosshairPrice?.takeIf { it.isFinite() && it > 0.0 }
+                        ?: ChartCrosshairMath.resolveCandleIndex(listAtDown, curCrosshairTs)
+                            ?.let { listAtDown[it].close.takeIf { p -> p.isFinite() && p > 0.0 } }
+                    var badgeFallthroughScrub = false
+                    var badgeFallthroughTransform = false
+                    var badgeFallthroughPos = down.position
+                    if (!curMeasureMode &&
+                        quickBadgeCenter != null &&
+                        curCrosshairTs != null &&
+                        curCrosshairPane == CrosshairPane.MAIN &&
+                        activeMainPrice != null
+                    ) {
+                        val hitR = max(layoutMetrics.quickOrderBadgeRadiusPx * 1.9f, quickOrderHitRadiusPx)
+                        if ((down.position - quickBadgeCenter).getDistance() <= hitR) {
+                            var badgeTapped = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    event.changes.forEach { it.consume() }
+                                    badgeTapped = true
+                                    break
+                                }
+                                if (pressed.size >= 2) {
+                                    badgeFallthroughTransform = true
+                                    break
+                                }
+                                val ch = pressed.first()
+                                badgeFallthroughPos = ch.position
+                                if ((ch.position - down.position).getDistance() > touchSlop) {
+                                    if (curCrosshairLock) {
+                                        badgeFallthroughScrub = true
+                                    } else {
+                                        badgeFallthroughTransform = true
+                                    }
+                                    if (ch.positionChanged()) ch.consume()
+                                    break
+                                }
+                            }
+                            if (badgeTapped) {
+                                down.consume()
+                                curHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                curOnQuickOrderTap(activeMainPrice, quickBadgeCenter)
+                                return@awaitEachGesture
+                            }
+                        }
+                    }
+
+                    // Priority 0b: Pane 2 / Pane 3 header legend pill tap -> jump straight to settings tab
+                    if (!badgeFallthroughScrub && !badgeFallthroughTransform) {
+                        val hitHeaderPane = ChartCrosshairMath.hitTestPaneHeader(
+                            touchX = down.position.x,
+                            touchY = down.position.y,
+                            plotW = plotW,
+                            headerHitPadPx = headerHitPadPx,
+                            headerHitMinHeightPx = headerHitMinHeightPx,
+                            candidates = listOf(
+                                Triple(
+                                    CrosshairPane.PANE_2,
+                                    layoutMetrics.pane2,
+                                    layoutMetrics.pane2HeaderRect?.let { floatArrayOf(it.left, it.top, it.right, it.bottom) }
+                                ),
+                                Triple(
+                                    CrosshairPane.PANE_3,
+                                    layoutMetrics.pane3,
+                                    layoutMetrics.pane3HeaderRect?.let { floatArrayOf(it.left, it.top, it.right, it.bottom) }
+                                )
+                            )
+                        )
+
+                        if (hitHeaderPane != null) {
+                            var headerTapped = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    event.changes.forEach { it.consume() }
+                                    headerTapped = true
+                                    break
+                                }
+                                if (pressed.size >= 2) {
+                                    badgeFallthroughTransform = true
+                                    break
+                                }
+                                val ch = pressed.first()
+                                badgeFallthroughPos = ch.position
+                                if ((ch.position - down.position).getDistance() > touchSlop) {
+                                    if (curCrosshairLock && !curMeasureMode) {
+                                        badgeFallthroughScrub = true
+                                    } else {
+                                        badgeFallthroughTransform = true
+                                    }
+                                    if (ch.positionChanged()) ch.consume()
+                                    break
+                                }
+                            }
+                            if (headerTapped) {
+                                down.consume()
+                                curHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                curOnPaneHeaderTapped(hitHeaderPane)
+                                return@awaitEachGesture
+                            }
+                        }
+                    }
+
+                    // Priority 1: RANGE / Measure Mode (supports drag-to-measure, 2-tap anchor, and 2-finger pinch zoom)
+                    if (curMeasureMode &&
+                        !badgeFallthroughTransform &&
+                        down.position.x in 0f..plotW &&
+                        down.position.y in 0f..usableH
+                    ) {
+                        val startPt = resolveMainMeasurePoint(down.position)
+                        var measureTransforming = false
+                        var measureDragging = false
+                        var measureLastPos = down.position
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                if (startPt != null) {
+                                    val anchor = pendingMeasureAnchor
+                                    if (anchor == null) {
+                                        pendingMeasureAnchor = startPt.second to startPt.third
+                                        curOnMeasureRange(null)
+                                        curOnPendingMeasure(true)
+                                        curHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    } else {
+                                        pendingMeasureAnchor = null
+                                        curOnPendingMeasure(false)
+                                        curOnMeasureRange(
+                                            ChartMeasureRange(
+                                                startOpenTimeMs = anchor.first,
+                                                startPrice = anchor.second,
+                                                endOpenTimeMs = startPt.second,
+                                                endPrice = startPt.third
+                                            )
+                                        )
+                                        curHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                }
+                                return@awaitEachGesture
+                            }
+                            if (pressed.size >= 2) {
+                                measureTransforming = true
+                                break
+                            }
+                            val ch = pressed.first()
+                            measureLastPos = ch.position
+                            if ((ch.position - down.position).getDistance() > touchSlop) {
+                                measureDragging = true
+                                if (ch.positionChanged()) ch.consume()
+                                break
+                            }
+                        }
+
+                        if (measureDragging && startPt != null) {
+                            pendingMeasureAnchor = null
+                            curOnPendingMeasure(false)
+                            lastSnappedOpenTimeMs = startPt.second
+                            curHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            resolveMainMeasurePoint(measureLastPos, clampToBounds = true)?.let { endPt ->
+                                curOnMeasureRange(
+                                    ChartMeasureRange(startPt.second, startPt.third, endPt.second, endPt.third)
+                                )
+                            }
+                            var lastEdgeMs = SystemClock.uptimeMillis()
+                            while (true) {
+                                val nearEdge = measureLastPos.x < edgeScrollZonePx || measureLastPos.x > plotW - edgeScrollZonePx
+                                val event = if (nearEdge) {
+                                    withTimeoutOrNull(EDGE_SCROLL_TICK_MS) { awaitPointerEvent() }
+                                } else {
+                                    awaitPointerEvent()
+                                }
+                                if (event == null) {
+                                    val nowUptime = SystemClock.uptimeMillis()
+                                    if (applyEdgeAutoScroll(nowUptime, lastEdgeMs, measureLastPos.x)) {
+                                        resolveMainMeasurePoint(measureLastPos, clampToBounds = true)?.let { endPt ->
+                                            if (lastSnappedOpenTimeMs != null && endPt.second != lastSnappedOpenTimeMs) {
+                                                curHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            lastSnappedOpenTimeMs = endPt.second
+                                            curOnMeasureRange(
+                                                ChartMeasureRange(startPt.second, startPt.third, endPt.second, endPt.third)
+                                            )
+                                        }
+                                    }
+                                    lastEdgeMs = nowUptime
+                                    continue
+                                }
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+                                if (pressed.size >= 2) {
+                                    measureTransforming = true
+                                    break
+                                }
+                                val ch = pressed.first()
+                                measureLastPos = ch.position
+                                val nowUptime = SystemClock.uptimeMillis()
+                                if (measureLastPos.x < edgeScrollZonePx || measureLastPos.x > plotW - edgeScrollZonePx) {
+                                    if (nowUptime - lastEdgeMs >= EDGE_SCROLL_TICK_MS) {
+                                        applyEdgeAutoScroll(nowUptime, lastEdgeMs, measureLastPos.x)
+                                        lastEdgeMs = nowUptime
+                                    }
+                                } else {
+                                    lastEdgeMs = nowUptime
+                                }
+                                resolveMainMeasurePoint(measureLastPos, clampToBounds = true)?.let { endPt ->
+                                    if (lastSnappedOpenTimeMs != null && endPt.second != lastSnappedOpenTimeMs) {
+                                        curHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    lastSnappedOpenTimeMs = endPt.second
+                                    curOnMeasureRange(
+                                        ChartMeasureRange(startPt.second, startPt.third, endPt.second, endPt.third)
+                                    )
+                                }
+                                if (ch.positionChanged()) ch.consume()
+                            }
+                        }
+
+                        if (measureTransforming) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+                                val zoom = if (event.calculateCentroidSize(useCurrent = false) > 0f) {
+                                    event.calculateZoom()
+                                } else 1f
+                                handleTransform(event.calculatePan().x, zoom)
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            }
+                        }
+                        return@awaitEachGesture
                     }
 
                     // Section 5.6: Pre-Phase-1 Y-hit test for draggable SL/TP lines (16.dp threshold).
@@ -355,17 +828,24 @@ fun TradingChartCanvas(
                     )
                     val hitLine = hitLineId?.let { id -> curPriceLines.firstOrNull { it.id == id } }
                     var startLineDragAtY: Float? = null
-                    if (hitLine != null && (down.position.x <= handleGrabZoneW || down.position.x >= plotW)) {
+                    if (!badgeFallthroughScrub && !badgeFallthroughTransform &&
+                        hitLine != null &&
+                        (down.position.x <= handleGrabZoneW || down.position.x >= plotW)
+                    ) {
                         down.consume()
                         startLineDragAtY = down.position.y
                     }
 
-                    var isScrubbing = false
-                    var isTransforming = false
-                    var lastPos = down.position
+                    var isScrubbing = badgeFallthroughScrub
+                    var isTransforming = badgeFallthroughTransform
+                    var lastPos = badgeFallthroughPos
+                    if (badgeFallthroughScrub) {
+                        emitCrosshairAt(lastPos, triggerStepHaptic = false)
+                    }
 
-                    if (startLineDragAtY == null) {
-                        // Phase 1: tap release, drag past slop (disambiguating SL/TP vertical drag), pinch, or 200ms long-press
+                    if (startLineDragAtY == null && !isScrubbing && !isTransforming) {
+                        val lockActive = curCrosshairLock && down.position.x in 0f..plotW && down.position.y in 0f..usableH
+                        // Phase 1: tap release, drag past slop (disambiguating SL/TP vertical drag or immediate lock scrub), pinch, or 200ms long-press
                         val phase1Result = withTimeoutOrNull(CROSSHAIR_LONG_PRESS_MS) {
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -379,6 +859,11 @@ fun TradingChartCanvas(
                                 lastPos = change.position
                                 val delta = change.position - down.position
                                 if (delta.getDistance() > touchSlop) {
+                                    if (lockActive) {
+                                        isScrubbing = true
+                                        if (change.positionChanged()) change.consume()
+                                        return@withTimeoutOrNull "LOCK_SCRUB"
+                                    }
                                     if (hitLine != null && abs(delta.y) > abs(delta.x)) {
                                         if (change.positionChanged()) change.consume()
                                         return@withTimeoutOrNull "SLTP_DRAG"
@@ -393,6 +878,9 @@ fun TradingChartCanvas(
 
                         if (phase1Result == "SLTP_DRAG" && hitLine != null) {
                             startLineDragAtY = lastPos.y
+                        } else if (phase1Result == "LOCK_SCRUB") {
+                            isScrubbing = true
+                            emitCrosshairAt(lastPos, triggerStepHaptic = false)
                         } else if (phase1Result == "TAP") {
                             val list = curCandles
                             val tappedIdx = ChartCrosshairMath.mapTouchToCandleIndex(
@@ -406,16 +894,30 @@ fun TradingChartCanvas(
                             )
                             if (tappedIdx != null) {
                                 val c = list[tappedIdx]
-                                if (curCrosshairTs == c.openTimeMs) {
-                                    curOnCrosshair(null, null)
+                                val detectedPane = ChartCrosshairMath.detectCrosshairPane(
+                                    down.position.y,
+                                    layoutMetrics.allPanes()
+                                )
+                                val tappedPane = ChartCrosshairMath.resolveCrosshairTargetPane(
+                                    detectedPane,
+                                    layoutMetrics.main
+                                ).pane
+                                if (curCrosshairTs == c.openTimeMs && curCrosshairPane == tappedPane) {
+                                    curOnCrosshair(null, null, CrosshairPane.MAIN, null)
                                 } else {
-                                    emitCrosshairAt(down.position)
+                                    emitCrosshairAt(down.position, triggerStepHaptic = false, clampToBounds = false)
                                 }
+                            } else if (curCrosshairTs != null &&
+                                down.position.x in 0f..plotW &&
+                                down.position.y in 0f..usableH
+                            ) {
+                                curOnCrosshair(null, null, CrosshairPane.MAIN, null)
                             }
                             return@awaitEachGesture
                         } else if (phase1Result == null && down.position.x in 0f..plotW && down.position.y in 0f..usableH) {
                             isScrubbing = true
-                            emitCrosshairAt(lastPos)
+                            curHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            emitCrosshairAt(lastPos, triggerStepHaptic = false)
                         } else if (phase1Result == null) {
                             isTransforming = true
                         }
@@ -463,9 +965,27 @@ fun TradingChartCanvas(
                         return@awaitEachGesture
                     }
 
-                    // Phase 2: scrub OR pan/zoom until all pointers lift
+                    // Phase 2: scrub (with gentle 24.dp edge auto-scroll & candle-step haptics) OR pan/zoom
+                    var lastEdgeTickUptimeMs = SystemClock.uptimeMillis()
                     while (true) {
-                        val event = awaitPointerEvent()
+                        val nearEdgeWhileScrubbing = isScrubbing &&
+                            (lastPos.x < edgeScrollZonePx || lastPos.x > plotW - edgeScrollZonePx)
+                        val event = if (nearEdgeWhileScrubbing) {
+                            withTimeoutOrNull(EDGE_SCROLL_TICK_MS) { awaitPointerEvent() }
+                        } else {
+                            awaitPointerEvent()
+                        }
+
+                        if (event == null) {
+                            // Stationary finger held inside 24.dp edge zone -> gently auto-scroll & snap crosshair
+                            val nowUptime = SystemClock.uptimeMillis()
+                            if (applyEdgeAutoScroll(nowUptime, lastEdgeTickUptimeMs, lastPos.x)) {
+                                emitCrosshairAt(lastPos, triggerStepHaptic = true)
+                            }
+                            lastEdgeTickUptimeMs = nowUptime
+                            continue
+                        }
+
                         val pressed = event.changes.filter { it.pressed }
                         if (pressed.isEmpty()) break
 
@@ -476,7 +996,16 @@ fun TradingChartCanvas(
                             } else {
                                 val change = pressed.first()
                                 lastPos = change.position
-                                emitCrosshairAt(lastPos)
+                                val nowUptime = SystemClock.uptimeMillis()
+                                if (lastPos.x < edgeScrollZonePx || lastPos.x > plotW - edgeScrollZonePx) {
+                                    if (nowUptime - lastEdgeTickUptimeMs >= EDGE_SCROLL_TICK_MS) {
+                                        applyEdgeAutoScroll(nowUptime, lastEdgeTickUptimeMs, lastPos.x)
+                                        lastEdgeTickUptimeMs = nowUptime
+                                    }
+                                } else {
+                                    lastEdgeTickUptimeMs = nowUptime
+                                }
+                                emitCrosshairAt(lastPos, triggerStepHaptic = true)
                                 if (change.positionChanged()) change.consume()
                             }
                         }
@@ -504,11 +1033,13 @@ fun TradingChartCanvas(
         val plotW = (totalW - priceAxisW).coerceAtLeast(10f)
         val usableH = (totalH - timeAxisH).coerceAtLeast(80f)
 
-        // Pane allocation: Main (50%) + Volume (10%) + Pane 2 (20%) + Pane 3 (20%)
-        val mainFrac = 0.50f
-        val volFrac = 0.10f
-        val pane2Frac = 0.20f
-        val pane3Frac = 0.20f
+        // Dynamic pane allocation: Main + Volume + visible Sub-Panes (Pane 2 & Pane 3)
+        val showP2 = chartPaneSettings.showPane2
+        val showP3 = chartPaneSettings.showPane3
+        val pane2Frac = if (showP2) 0.20f else 0f
+        val pane3Frac = if (showP3) 0.20f else 0f
+        val volFrac = if (!showP2 && !showP3) 0.12f else 0.10f
+        val mainFrac = (1f - volFrac - pane2Frac - pane3Frac).coerceAtLeast(0.45f)
 
         val mainTop = 0f
         val mainH = usableH * mainFrac
@@ -526,7 +1057,7 @@ fun TradingChartCanvas(
 
         fun xForIndex(i: Int): Float = plotW - (rightSlot - i) * barWidthPx
 
-        // Auto-scale Y across visible candles + visible RAVV zone 2 bands (matches DMIATRL2)
+        // Auto-scale Y across visible candles + visible RAVV bands (or VWAP when bands hidden)
         var minP = Double.MAX_VALUE
         var maxP = -Double.MAX_VALUE
         var maxVol = 0.0
@@ -537,8 +1068,17 @@ fun TradingChartCanvas(
             if (c.volume > maxVol) maxVol = c.volume
             if (showRavv && i < bundle.ravv.size) {
                 val rb = bundle.ravv[i]
-                rb.upper2?.let { if (it > maxP) maxP = it }
-                rb.lower2?.let { if (it < minP) minP = it }
+                if (rb.trendActive) {
+                    if (indicatorSettings.ravvShowBands || indicatorSettings.ravvShowClouds) {
+                        rb.upper2?.takeIf { it.isFinite() }?.let { if (it > maxP) maxP = it }
+                        rb.lower2?.takeIf { it.isFinite() }?.let { if (it < minP) minP = it }
+                    } else {
+                        rb.adxVwap?.takeIf { it.isFinite() }?.let {
+                            if (it > maxP) maxP = it
+                            if (it < minP) minP = it
+                        }
+                    }
+                }
             }
         }
         if (minP == Double.MAX_VALUE || maxP <= minP) {
@@ -548,11 +1088,18 @@ fun TradingChartCanvas(
         val padP = (maxP - minP) * 0.08
         minP -= padP
         maxP += padP
-        layoutMetrics[0] = minP
-        layoutMetrics[1] = maxP
-        layoutMetrics[2] = mainTop.toDouble()
-        layoutMetrics[3] = mainH.toDouble()
-        layoutMetrics[4] = usableH.toDouble()
+        layoutMetrics.usableH = usableH
+        layoutMetrics.plotW = plotW
+        layoutMetrics.main = PaneScaleMetrics(
+            pane = CrosshairPane.MAIN,
+            paneTop = mainTop,
+            paneH = mainH,
+            plotTop = mainTop,
+            plotH = mainH,
+            minVal = minP,
+            maxVal = maxP
+        )
+        layoutMetrics.quickOrderBadgeCenter = null
 
         fun yForPrice(p: Double): Float = ChartCrosshairMath.yForPrice(p, mainTop, mainH, minP, maxP)
 
@@ -573,14 +1120,19 @@ fun TradingChartCanvas(
         // Resolve trailing candle + Crosshair anchor and Pane 1 right-axis pills up front so
         // gray grid tick labels occluded by pills are cleanly suppressed (no ghost digits peeking behind pills)
         val trailing = candles.lastOrNull()
+        val effectiveLivePrice = livePrice?.takeIf { it.isFinite() && it > 0.0 }
+            ?: trailing?.close?.takeIf { it.isFinite() && it > 0.0 }
         val chIdx = ChartCrosshairMath.resolveCandleIndex(candles, crosshairOpenTimeMs)
         val chCandle = chIdx?.let { candles[it] }
+        val activeBarIdx = chIdx ?: candles.lastIndex
+        val activeBarOpenTimeMs = candles.getOrNull(activeBarIdx)?.openTimeMs
         val chP = chCandle?.let { c -> crosshairPrice?.takeIf { it.isFinite() && it > 0.0 } ?: c.close }
+        val isMainCrosshair = chIdx != null && chCandle != null && crosshairPane == CrosshairPane.MAIN
 
         val pane1PillRequests = ArrayList<AxisPillRequest>(14)
         val pane1PillVisuals = HashMap<String, Pane1AxisPillVisual>(14)
 
-        if (chP != null && chP in minP..maxP) {
+        if (isMainCrosshair && chP != null && chP in minP..maxP) {
             val cy = yForPrice(chP)
             val pRes = textMeasurer.measure(
                 formatPriceShort(chP, pricePrecision),
@@ -588,7 +1140,19 @@ fun TradingChartCanvas(
                 maxLines = 1,
                 softWrap = false
             )
-            val chPillH = pRes.size.height + pillPadV * 2f
+            val pctFromLive = effectiveLivePrice?.let { ChartCrosshairMath.computePctFromLivePrice(chP, it) }
+            val deltaRes = pctFromLive?.let { pct ->
+                textMeasurer.measure(
+                    String.format(Locale.US, "%+.2f%%", pct),
+                    if (pct >= 0.0) crosshairDeltaPosStyle else crosshairDeltaNegStyle,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            val chPillH = ChartCrosshairMath.computeLivePricePillHeight(
+                priceHeightPx = pRes.size.height.toFloat(),
+                countdownHeightPx = deltaRes?.size?.height?.toFloat()
+            )
             pane1PillRequests.add(
                 AxisPillRequest(
                     id = "CROSSHAIR",
@@ -602,7 +1166,9 @@ fun TradingChartCanvas(
             pane1PillVisuals["CROSSHAIR"] = Pane1AxisPillVisual(
                 bgColor = StudioChartColors.CrosshairPillBg,
                 primaryText = pRes,
-                topPadPx = pillPadV,
+                secondaryText = deltaRes,
+                topPadPx = if (deltaRes != null) 3f else pillPadV,
+                lineGapPx = 1.5f,
                 leftPadPx = pillPadH
             )
         }
@@ -651,7 +1217,8 @@ fun TradingChartCanvas(
             if (effectivePrice !in minP..maxP) return@forEachIndexed
             val y = yForPrice(effectivePrice)
             val lineTextStyle = rightAxis.pillStyleFor(line.color)
-            val txt = "${line.label.take(2)} ${formatPriceShort(effectivePrice, pricePrecision)}"
+            val prefix = ChartCrosshairMath.formatPriceLineAxisPrefix(line.id, line.label)
+            val txt = "$prefix ${formatPriceShort(effectivePrice, pricePrecision)}"
             val res = textMeasurer.measure(txt, lineTextStyle, maxLines = 1, softWrap = false)
             val pH = res.size.height + 4f
             val pillId = "LINE_${lineIdx}_${line.id}"
@@ -714,13 +1281,23 @@ fun TradingChartCanvas(
                     )
                 }
 
-                registerRavvPill("RAVV_VWAP", activeRavv.adxVwap, StudioChartColors.RavvVwap, AxisPillPriority.RAVV_VWAP, 1.1f)
-                registerRavvPill("RAVV_U3", activeRavv.upper3, StudioChartColors.RavvUpper3, AxisPillPriority.RAVV_BAND, 0.85f)
-                registerRavvPill("RAVV_U2", activeRavv.upper2, StudioChartColors.RavvUpper2, AxisPillPriority.RAVV_BAND, 0.85f)
-                registerRavvPill("RAVV_U1", activeRavv.upper1, StudioChartColors.RavvUpper1, AxisPillPriority.RAVV_BAND, 0.85f)
-                registerRavvPill("RAVV_L1", activeRavv.lower1, StudioChartColors.RavvLower1, AxisPillPriority.RAVV_BAND, 0.85f)
-                registerRavvPill("RAVV_L2", activeRavv.lower2, StudioChartColors.RavvLower2, AxisPillPriority.RAVV_BAND, 0.85f)
-                registerRavvPill("RAVV_L3", activeRavv.lower3, StudioChartColors.RavvLower3, AxisPillPriority.RAVV_BAND, 0.85f)
+                val vwapCol = hexColor(indicatorSettings.ravvVwapColorHex, 0xFFFFFFFFL).copy(alpha = 1f)
+                val u1Col = hexColor(indicatorSettings.ravvU1ColorHex, 0xFFFFAA00L).copy(alpha = 1f)
+                val u2Col = hexColor(indicatorSettings.ravvU2ColorHex, 0xFFFF5500L).copy(alpha = 1f)
+                val u3Col = hexColor(indicatorSettings.ravvU3ColorHex, 0xFFFF0000L).copy(alpha = 1f)
+                val l1Col = hexColor(indicatorSettings.ravvL1ColorHex, 0xFF00FFAAL).copy(alpha = 1f)
+                val l2Col = hexColor(indicatorSettings.ravvL2ColorHex, 0xFF00E6FFL).copy(alpha = 1f)
+                val l3Col = hexColor(indicatorSettings.ravvL3ColorHex, 0xFF0055FFL).copy(alpha = 1f)
+
+                registerRavvPill("RAVV_VWAP", activeRavv.adxVwap, vwapCol, AxisPillPriority.RAVV_VWAP, 1.1f)
+                if (indicatorSettings.ravvShowBands) {
+                    registerRavvPill("RAVV_U3", activeRavv.upper3, u3Col, AxisPillPriority.RAVV_BAND, 0.85f)
+                    registerRavvPill("RAVV_U2", activeRavv.upper2, u2Col, AxisPillPriority.RAVV_BAND, 0.85f)
+                    registerRavvPill("RAVV_U1", activeRavv.upper1, u1Col, AxisPillPriority.RAVV_BAND, 0.85f)
+                    registerRavvPill("RAVV_L1", activeRavv.lower1, l1Col, AxisPillPriority.RAVV_BAND, 0.85f)
+                    registerRavvPill("RAVV_L2", activeRavv.lower2, l2Col, AxisPillPriority.RAVV_BAND, 0.85f)
+                    registerRavvPill("RAVV_L3", activeRavv.lower3, l3Col, AxisPillPriority.RAVV_BAND, 0.85f)
+                }
             }
         }
 
@@ -789,7 +1366,7 @@ fun TradingChartCanvas(
                         candles = candles,
                         start = firstVisibleIdx,
                         end = safeEnd,
-                        showLabels = indicatorSettings.ravvShowLabels,
+                        settings = indicatorSettings,
                         xForIndex = ::xForIndex,
                         yForPrice = ::yForPrice,
                         textMeasurer = textMeasurer,
@@ -941,6 +1518,18 @@ fun TradingChartCanvas(
         // === VOLUME HISTOGRAM STRIP ===
         drawLine(StudioChartColors.Divider, Offset(0f, volTop), Offset(totalW, volTop), strokeWidth = axisDividerStrokePx)
         val volPlotSpan = (volH - 12f).coerceAtLeast(1f)
+        val volPlotTop = volTop + volH - 2f - volPlotSpan
+        val volScaleMetrics = PaneScaleMetrics(
+            pane = CrosshairPane.VOLUME,
+            paneTop = volTop,
+            paneH = volH,
+            plotTop = volPlotTop,
+            plotH = volPlotSpan,
+            minVal = 0.0,
+            maxVal = maxVol
+        )
+        layoutMetrics.volume = volScaleMetrics
+
         fun yForVol(v: Double): Float {
             if (maxVol <= 0.0) return volTop + volH - 2f
             val frac = (v.coerceIn(0.0, maxVol) / maxVol).toFloat()
@@ -966,25 +1555,60 @@ fun TradingChartCanvas(
                 }
             }
         }
-        drawPaneTitle("VOL", volTop, volH, plotW, textMeasurer, axisStyle)
+        val activeVolCandle = candles.getOrNull(activeBarIdx)
+        val activeVolMetrics = activeVolCandle?.let { ChartCrosshairMath.computeBarMetrics(it) }
+        val volLegend = buildString {
+            append("VOL ")
+            append(activeVolCandle?.let { ChartCrosshairMath.formatVolumeCompact(it.volume) } ?: "—")
+            activeVolMetrics?.takerBuyPct?.let { append(" · TB ${"%.0f".format(Locale.US, it)}%") }
+            activeVolMetrics?.netDelta?.let { nd ->
+                val sign = if (nd >= 0.0) "+" else "-"
+                append(" · Δ $sign${ChartCrosshairMath.formatVolumeCompact(abs(nd))}")
+            }
+        }
+        drawPaneTitle(volLegend, volTop, volH, plotW, textMeasurer, axisStyle)
+        val volChVal = if (chIdx != null && crosshairPane == CrosshairPane.VOLUME) crosshairSubPaneValue else null
+        val volChY = volChVal?.let { ChartCrosshairMath.yForSubPaneValue(it, volScaleMetrics) }
+        if (volChY != null) {
+            drawSubPaneCrosshairLine(
+                y = volChY,
+                paneTop = volTop,
+                paneH = volH,
+                plotW = plotW,
+                strokePx = crosshairStrokePx,
+                effect = crosshairEffect
+            )
+        }
         if (maxVol > 0.0) {
             clipRect(left = plotW, top = volTop, right = totalW, bottom = volTop + volH) {
-                val liveVolPill = trailing?.takeIf { it.volume.isFinite() }?.let { c ->
-                    val liveVolColor = if (c.close >= c.open) {
-                        StudioChartColors.VolPillBull
-                    } else {
-                        StudioChartColors.VolPillBear
+                val liveVolPill = if (showIndicatorAxisPills) {
+                    trailing?.takeIf { it.volume.isFinite() }?.let { c ->
+                        val liveVolColor = if (c.close >= c.open) {
+                            StudioChartColors.VolPillBull
+                        } else {
+                            StudioChartColors.VolPillBear
+                        }
+                        prepareSubPanePill(
+                            text = ChartCrosshairMath.formatVolumeCompact(c.volume),
+                            desiredCenterY = yForVol(c.volume),
+                            paneTop = volTop,
+                            paneH = volH,
+                            bgColor = liveVolColor,
+                            rightAxis = rightAxis,
+                            textMeasurer = textMeasurer
+                        )
                     }
-                    prepareSubPanePill(
-                        text = ChartCrosshairMath.formatVolumeCompact(c.volume),
-                        desiredCenterY = yForVol(c.volume),
+                } else null
+                val volChPill = if (volChVal != null && volChY != null) {
+                    prepareSubPaneCrosshairPill(
+                        text = ChartCrosshairMath.formatSubPaneValue(volChVal, SubPaneValueFormat.VOLUME),
+                        desiredCenterY = volChY,
                         paneTop = volTop,
                         paneH = volH,
-                        bgColor = liveVolColor,
-                        rightAxis = rightAxis,
+                        pillStyle = pillStyle,
                         textMeasurer = textMeasurer
                     )
-                }
+                } else null
 
                 val topVolRes = textMeasurer.measure(
                     ChartCrosshairMath.formatVolumeCompact(maxVol),
@@ -999,9 +1623,7 @@ fun TradingChartCanvas(
                     itemHeight = topVolRes.size.height.toFloat(),
                     marginPx = 2f
                 )
-                val topVolOccluded = liveVolPill != null && ChartCrosshairMath.overlapsVerticalRange(
-                    topVolY, topVolY + topVolRes.size.height, liveVolPill.top, liveVolPill.bottom, padPx = 1f
-                )
+                val topVolOccluded = isSubPaneTickOccluded(topVolY, topVolY + topVolRes.size.height, liveVolPill, volChPill)
                 if (!topVolOccluded) {
                     drawText(topVolRes, topLeft = Offset(axisLabelX, topVolY))
                 }
@@ -1019,9 +1641,7 @@ fun TradingChartCanvas(
                     itemHeight = midVolRes.size.height.toFloat(),
                     marginPx = 2f
                 )
-                val midVolOccluded = liveVolPill != null && ChartCrosshairMath.overlapsVerticalRange(
-                    midVolY, midVolY + midVolRes.size.height, liveVolPill.top, liveVolPill.bottom, padPx = 1f
-                )
+                val midVolOccluded = isSubPaneTickOccluded(midVolY, midVolY + midVolRes.size.height, liveVolPill, volChPill)
                 if (!midVolOccluded && (topVolOccluded || midVolY >= topVolY + topVolRes.size.height + 2f)) {
                     drawText(midVolRes, topLeft = Offset(axisLabelX, midVolY))
                 }
@@ -1029,172 +1649,296 @@ fun TradingChartCanvas(
                 if (liveVolPill != null) {
                     drawPreparedSubPanePill(liveVolPill, rightAxis)
                 }
+                if (volChPill != null) {
+                    drawPreparedSubPanePill(volChPill, rightAxis)
+                }
             }
         }
 
         // === PANE 2 (SWITCHABLE: OI + FLOW / RAW INTENSITY / TSI) ===
-        drawLine(StudioChartColors.Divider, Offset(0f, pane2Top), Offset(totalW, pane2Top), strokeWidth = axisDividerStrokePx)
-        clipRect(left = 0f, top = pane2Top, right = totalW, bottom = pane2Top + pane2H) {
-            when (pane2Mode) {
-                Pane2Mode.OI_FLOW -> drawOiFlowPane(
-                    bars = bundle.alignedBars,
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane2Top,
-                    height = pane2H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane2Mode.RAW_INTENSITY -> drawRitPane(
-                    points = bundle.rawIntensity,
-                    settings = indicatorSettings,
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane2Top,
-                    height = pane2H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane2Mode.TSI -> drawTsiPane(
-                    points = bundle.tsi,
-                    oiStatus = oiStatus,
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane2Top,
-                    height = pane2H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
+        val pane2ChVal = if (showP2 && chIdx != null && crosshairPane == CrosshairPane.PANE_2) crosshairSubPaneValue else null
+        if (showP2 && pane2H > 1f) {
+            drawLine(StudioChartColors.Divider, Offset(0f, pane2Top), Offset(totalW, pane2Top), strokeWidth = axisDividerStrokePx)
+            clipRect(left = 0f, top = pane2Top, right = totalW, bottom = pane2Top + pane2H) {
+                when (pane2Mode) {
+                    Pane2Mode.OI_FLOW -> drawOiFlowPane(
+                        paneId = CrosshairPane.PANE_2,
+                        bars = bundle.alignedBars,
+                        paneSettings = chartPaneSettings,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane2Top,
+                        height = pane2H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane2ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane2 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane2HeaderRect = it }
+                    )
+                    Pane2Mode.RAW_INTENSITY -> drawRitPane(
+                        paneId = CrosshairPane.PANE_2,
+                        points = bundle.rawIntensity,
+                        settings = indicatorSettings,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane2Top,
+                        height = pane2H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane2ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane2 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane2HeaderRect = it }
+                    )
+                    Pane2Mode.TSI -> drawTsiPane(
+                        paneId = CrosshairPane.PANE_2,
+                        points = bundle.tsi,
+                        settings = indicatorSettings,
+                        showLivePill = showIndicatorAxisPills,
+                        oiStatus = oiStatus,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane2Top,
+                        height = pane2H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane2ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane2 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane2HeaderRect = it }
+                    )
+                }
             }
+        } else {
+            layoutMetrics.pane2 = PaneScaleMetrics(pane = CrosshairPane.PANE_2)
+            layoutMetrics.pane2HeaderRect = null
         }
 
         // === PANE 3 (SWITCHABLE: SMPE / FUNDING / BASIS / VALT SCALE / CROWDING / TSI / RAW INT) ===
-        drawLine(StudioChartColors.Divider, Offset(0f, pane3Top), Offset(totalW, pane3Top), strokeWidth = axisDividerStrokePx)
-        clipRect(left = 0f, top = pane3Top, right = totalW, bottom = pane3Top + pane3H) {
-            when (pane3Mode) {
-                Pane3Mode.SMPE_RATIO -> drawMetricLinePane(
-                    title = "SMPE RATIO",
-                    bars = bundle.alignedBars,
-                    valueSelector = { it.smpeCapitalRatio },
-                    refLine = 1.0,
-                    lineColor = StudioChartColors.Cyan,
-                    unitSuffix = "x",
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane3Top,
-                    height = pane3H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane3Mode.FUNDING -> drawMetricLinePane(
-                    title = "FUNDING %",
-                    bars = bundle.alignedBars,
-                    valueSelector = { it.oiFundingRatePct },
-                    refLine = 0.0,
-                    lineColor = StudioChartColors.Gold,
-                    unitSuffix = "%",
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane3Top,
-                    height = pane3H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane3Mode.BASIS -> drawMetricLinePane(
-                    title = "MARK/IDX BASIS %",
-                    bars = bundle.alignedBars,
-                    valueSelector = { it.oiMarkIndexBasisPct },
-                    refLine = 0.0,
-                    lineColor = StudioChartColors.Sky,
-                    unitSuffix = "%",
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane3Top,
-                    height = pane3H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane3Mode.VALT_SCALE -> drawMetricLinePane(
-                    title = "VALT SCALE",
-                    bars = bundle.alignedBars,
-                    valueSelector = { it.valtVolScaleFactor },
-                    refLine = 1.0,
-                    fixedMin = 0.0,
-                    fixedMax = 1.15,
-                    lineColor = StudioChartColors.GreenBright,
-                    colorSelector = { v -> if (v < 1.0) StudioChartColors.Bear else StudioChartColors.GreenBright },
-                    unitSuffix = "x",
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane3Top,
-                    height = pane3H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane3Mode.CROWDING -> drawMetricLinePane(
-                    title = "CROWDING RISK",
-                    bars = bundle.alignedBars,
-                    valueSelector = { it.crowdingRiskScore?.toDouble() },
-                    refLine = 60.0,
-                    fixedMin = 0.0,
-                    fixedMax = 100.0,
-                    lineColor = StudioChartColors.Gold,
-                    colorSelector = { v ->
-                        when {
-                            v >= 70.0 -> StudioChartColors.Bear
-                            v >= 45.0 -> StudioChartColors.Gold
-                            else -> StudioChartColors.Bull
-                        }
-                    },
-                    unitSuffix = "",
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane3Top,
-                    height = pane3H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane3Mode.TSI -> drawTsiPane(
-                    points = bundle.tsi,
-                    oiStatus = oiStatus,
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane3Top,
-                    height = pane3H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
-                Pane3Mode.RAW_INTENSITY -> drawRitPane(
-                    points = bundle.rawIntensity,
-                    settings = indicatorSettings,
-                    start = firstVisibleIdx,
-                    end = lastVisibleIdx,
-                    top = pane3Top,
-                    height = pane3H,
-                    plotW = plotW,
-                    xForIndex = ::xForIndex,
-                    textMeasurer = textMeasurer,
-                    rightAxis = rightAxis
-                )
+        val pane3ChVal = if (showP3 && chIdx != null && crosshairPane == CrosshairPane.PANE_3) crosshairSubPaneValue else null
+        if (showP3 && pane3H > 1f) {
+            drawLine(StudioChartColors.Divider, Offset(0f, pane3Top), Offset(totalW, pane3Top), strokeWidth = axisDividerStrokePx)
+            clipRect(left = 0f, top = pane3Top, right = totalW, bottom = pane3Top + pane3H) {
+                when (pane3Mode) {
+                    Pane3Mode.SMPE_RATIO -> drawMetricLinePane(
+                        paneId = CrosshairPane.PANE_3,
+                        title = "SMPE RATIO",
+                        bars = bundle.alignedBars,
+                        valueSelector = { it.smpeCapitalRatio },
+                        refLine = 1.0,
+                        lineColor = StudioChartColors.Cyan,
+                        unitSuffix = "x",
+                        crosshairFormat = SubPaneValueFormat.MULTIPLIER_X,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane3Top,
+                        height = pane3H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane3ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane3 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane3HeaderRect = it }
+                    )
+                    Pane3Mode.FUNDING -> drawMetricLinePane(
+                        paneId = CrosshairPane.PANE_3,
+                        title = "FUNDING %",
+                        bars = bundle.alignedBars,
+                        valueSelector = { it.oiFundingRatePct },
+                        refLine = 0.0,
+                        lineColor = StudioChartColors.Gold,
+                        unitSuffix = "%",
+                        crosshairFormat = SubPaneValueFormat.SIGNED_PERCENT,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane3Top,
+                        height = pane3H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane3ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane3 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane3HeaderRect = it }
+                    )
+                    Pane3Mode.BASIS -> drawMetricLinePane(
+                        paneId = CrosshairPane.PANE_3,
+                        title = "MARK/IDX BASIS %",
+                        bars = bundle.alignedBars,
+                        valueSelector = { it.oiMarkIndexBasisPct },
+                        refLine = 0.0,
+                        lineColor = StudioChartColors.Sky,
+                        unitSuffix = "%",
+                        crosshairFormat = SubPaneValueFormat.SIGNED_PERCENT,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane3Top,
+                        height = pane3H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane3ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane3 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane3HeaderRect = it }
+                    )
+                    Pane3Mode.VALT_SCALE -> drawMetricLinePane(
+                        paneId = CrosshairPane.PANE_3,
+                        title = "VALT SCALE",
+                        bars = bundle.alignedBars,
+                        valueSelector = { it.valtVolScaleFactor },
+                        refLine = 1.0,
+                        fixedMin = 0.0,
+                        fixedMax = 1.15,
+                        lineColor = StudioChartColors.GreenBright,
+                        colorSelector = { v -> if (v < 1.0) StudioChartColors.Bear else StudioChartColors.GreenBright },
+                        unitSuffix = "x",
+                        crosshairFormat = SubPaneValueFormat.MULTIPLIER_X,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        legendSuffixSelector = { b -> if (b.valtIsDeadMarket) " DEAD" else "" },
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane3Top,
+                        height = pane3H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane3ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane3 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane3HeaderRect = it }
+                    )
+                    Pane3Mode.CROWDING -> drawMetricLinePane(
+                        paneId = CrosshairPane.PANE_3,
+                        title = "CROWDING RISK",
+                        bars = bundle.alignedBars,
+                        valueSelector = { it.crowdingRiskScore?.toDouble() },
+                        refLine = 60.0,
+                        fixedMin = 0.0,
+                        fixedMax = 100.0,
+                        lineColor = StudioChartColors.Gold,
+                        colorSelector = { v ->
+                            when {
+                                v >= 70.0 -> StudioChartColors.Bear
+                                v >= 45.0 -> StudioChartColors.Gold
+                                else -> StudioChartColors.Bull
+                            }
+                        },
+                        unitSuffix = "",
+                        crosshairFormat = SubPaneValueFormat.INDEX_0_100,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane3Top,
+                        height = pane3H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane3ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane3 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane3HeaderRect = it }
+                    )
+                    Pane3Mode.TSI -> drawTsiPane(
+                        paneId = CrosshairPane.PANE_3,
+                        points = bundle.tsi,
+                        settings = indicatorSettings,
+                        showLivePill = showIndicatorAxisPills,
+                        oiStatus = oiStatus,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane3Top,
+                        height = pane3H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane3ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane3 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane3HeaderRect = it }
+                    )
+                    Pane3Mode.RAW_INTENSITY -> drawRitPane(
+                        paneId = CrosshairPane.PANE_3,
+                        points = bundle.rawIntensity,
+                        settings = indicatorSettings,
+                        showLivePill = showIndicatorAxisPills,
+                        activeIdx = activeBarIdx,
+                        activeOpenTimeMs = activeBarOpenTimeMs,
+                        start = firstVisibleIdx,
+                        end = lastVisibleIdx,
+                        top = pane3Top,
+                        height = pane3H,
+                        plotW = plotW,
+                        xForIndex = ::xForIndex,
+                        textMeasurer = textMeasurer,
+                        rightAxis = rightAxis,
+                        crosshairValue = pane3ChVal,
+                        crosshairStrokePx = crosshairStrokePx,
+                        crosshairEffect = crosshairEffect,
+                        pillStyle = pillStyle,
+                        onMetricsUpdated = { layoutMetrics.pane3 = it },
+                        onHeaderRectUpdated = { layoutMetrics.pane3HeaderRect = it }
+                    )
+                }
             }
+        } else {
+            layoutMetrics.pane3 = PaneScaleMetrics(pane = CrosshairPane.PANE_3)
+            layoutMetrics.pane3HeaderRect = null
         }
 
         // Crisp 1.dp vertical axis divider separating the plot area from the right-axis column
@@ -1207,19 +1951,75 @@ fun TradingChartCanvas(
 
         // === TIME AXIS (UTC MM-dd HH:mm) ===
         drawLine(StudioChartColors.Divider, Offset(0f, usableH), Offset(totalW, usableH), strokeWidth = axisDividerStrokePx)
+        val chTimePillSpan: Triple<TextLayoutResult, Float, Float>? = if (chIdx != null && chCandle != null) {
+            val chAxisX = xForIndex(chIdx)
+            if (chAxisX in 0f..plotW) {
+                reusableDate.time = chCandle.openTimeMs
+                val tRes = textMeasurer.measure(timeFmt.format(reusableDate), pillStyle, maxLines = 1, softWrap = false)
+                val tPillW = tRes.size.width + pillPadH * 2f
+                val tPillLeft = (chAxisX - tPillW / 2f).coerceIn(0f, (plotW - tPillW).coerceAtLeast(0f))
+                Triple(tRes, tPillLeft, tPillW)
+            } else null
+        } else null
+
         val stride = max(1, (visibleBars / 4f).toInt())
+        val minTimeGapPx = 6f * density.density
+        var lastTimeLabelRight = Float.NEGATIVE_INFINITY
         var idx = firstVisibleIdx
         while (idx <= lastVisibleIdx) {
             val x = xForIndex(idx)
             if (x in 24f..(plotW - 40f)) {
                 reusableDate.time = candles[idx].openTimeMs
                 val res = textMeasurer.measure(timeFmt.format(reusableDate), axisStyle, maxLines = 1, softWrap = false)
-                drawText(res, topLeft = Offset(x - res.size.width / 2f, usableH + 4f))
+                val labelLeft = x - res.size.width / 2f
+                val labelRight = labelLeft + res.size.width
+                val overlapsChPill = chTimePillSpan != null &&
+                    labelLeft < chTimePillSpan.second + chTimePillSpan.third + 2f &&
+                    labelRight > chTimePillSpan.second - 2f
+                if (!overlapsChPill && labelLeft >= lastTimeLabelRight + minTimeGapPx && labelLeft >= 2f && labelRight <= plotW - 2f) {
+                    drawText(res, topLeft = Offset(labelLeft, usableH + 4f))
+                    lastTimeLabelRight = labelRight
+                }
             }
             idx += stride
         }
 
-        // === CROSSHAIR LINES & TIME PILL (Crosshair right-axis price pill placed above with top priority) ===
+        // Bottom-right axis corner timezone badge (`UTC` or compact local offset/code)
+        val tzSampleMs = candles.lastOrNull()?.openTimeMs ?: System.currentTimeMillis()
+        val tzTag = ChartCrosshairMath.formatAxisTimezoneTag(
+            mode = chartPaneSettings.axisTimezone,
+            timeZone = axisTimeZone,
+            sampleTimeMs = tzSampleMs
+        )
+        val tzRes = textMeasurer.measure(tzTag, axisStyle, maxLines = 1, softWrap = false)
+        val tzTop = usableH + ((totalH - usableH - tzRes.size.height) * 0.5f).coerceAtLeast(2f)
+        clipRect(left = plotW + axisDividerStrokePx, top = usableH, right = totalW, bottom = totalH) {
+            drawText(tzRes, topLeft = Offset(axisLabelX, tzTop))
+        }
+
+        // === RANGE / MEASURE OVERLAY & INLINE FLOATING BADGE (Pane 1) ===
+        if (pendingMeasureAnchor != null || measureRange != null) {
+            clipRect(left = 0f, top = mainTop, right = plotW, bottom = mainTop + mainH) {
+                drawRangeMeasureOverlay(
+                    candles = candles,
+                    pendingAnchor = pendingMeasureAnchor,
+                    measureRange = measureRange,
+                    pricePrecision = pricePrecision,
+                    mainTop = mainTop,
+                    mainH = mainH,
+                    plotW = plotW,
+                    xForIndex = ::xForIndex,
+                    yForPrice = ::yForPrice,
+                    dashedEffect = crosshairEffect,
+                    textMeasurer = textMeasurer,
+                    primaryStyle = rangeBadgePrimaryStyle,
+                    secondaryStyle = rangeBadgeSecondaryStyle,
+                    densityPx = density.density
+                )
+            }
+        }
+
+        // === CROSSHAIR LINES, TIME PILL, FLOATING HUD & `+` QUICK-ORDER BADGE ===
         if (chIdx != null && chCandle != null) {
             val cx = xForIndex(chIdx)
 
@@ -1232,24 +2032,94 @@ fun TradingChartCanvas(
                     pathEffect = crosshairEffect
                 )
             }
-            if (chP != null && chP in minP..maxP) {
-                val cy = yForPrice(chP)
+            val mainCrosshairY = if (isMainCrosshair && chP != null && chP in minP..maxP) {
+                yForPrice(chP)
+            } else null
+            val showQuickOrderBadge = mainCrosshairY != null && !measureModeEnabled
+            if (mainCrosshairY != null) {
                 clipRect(left = 0f, top = mainTop, right = plotW, bottom = mainTop + mainH) {
                     drawLine(
                         color = StudioChartColors.CrosshairLine,
-                        start = Offset(0f, cy),
-                        end = Offset(plotW, cy),
+                        start = Offset(0f, mainCrosshairY),
+                        end = Offset(plotW, mainCrosshairY),
                         strokeWidth = crosshairStrokePx,
                         pathEffect = crosshairEffect
                     )
                 }
             }
-            if (cx in 0f..plotW) {
+
+            // Auto-flipping compact floating OHLCV + telemetry HUD card inside Pane 1
+            // Reserves right clearance whenever the `+` quick-order badge is displayed so HUD never covers `+`.
+            val hudRightMarginPx = if (showQuickOrderBadge) {
+                max(hudMarginPx, quickOrderOffsetXPx + quickOrderBadgeRadiusPx + 6f * density.density)
+            } else {
+                hudMarginPx
+            }
+            clipRect(left = 0f, top = mainTop, right = plotW, bottom = mainTop + mainH) {
                 reusableDate.time = chCandle.openTimeMs
-                val tRes = textMeasurer.measure(timeFmt.format(reusableDate), pillStyle, maxLines = 1, softWrap = false)
-                val tPillW = tRes.size.width + pillPadH * 2f
+                val tzSuffix = if (chartPaneSettings.axisTimezone == ChartAxisTimezone.UTC) {
+                    "UTC"
+                } else {
+                    axisTimeZone.getDisplayName(axisTimeZone.inDaylightTime(reusableDate), TimeZone.SHORT, Locale.US)
+                }
+                val utcTimeLabel = "${timeFmt.format(reusableDate)} $tzSuffix"
+                val hudAligned = resolveAlignedItem(bundle.alignedBars, chIdx, chCandle.openTimeMs) { it.openTimeMs }
+                val hudTsi = resolveAlignedItem(bundle.tsi, chIdx, chCandle.openTimeMs) { it.openTimeMs }
+                val hudRit = resolveAlignedItem(bundle.rawIntensity, chIdx, chCandle.openTimeMs) { it.openTimeMs }
+                val hudSide = drawFloatingCrosshairHud(
+                    candle = chCandle,
+                    utcTimeLabel = utcTimeLabel,
+                    pricePrecision = pricePrecision,
+                    livePrice = effectiveLivePrice,
+                    crosshairPrice = chP,
+                    pane2Mode = pane2Mode,
+                    pane3Mode = pane3Mode,
+                    paneSettings = chartPaneSettings,
+                    indicatorSettings = indicatorSettings,
+                    alignedBar = hudAligned,
+                    tsiPoint = hudTsi,
+                    ritPoint = hudRit,
+                    crosshairX = cx,
+                    plotW = plotW,
+                    mainTop = mainTop,
+                    mainH = mainH,
+                    topOffsetPx = hudTopOffsetPx,
+                    marginPx = hudMarginPx,
+                    rightMarginPx = hudRightMarginPx,
+                    previousSide = lastHudSideHolder[0],
+                    hysteresisPx = hudHysteresisPx,
+                    textMeasurer = textMeasurer,
+                    baseStyle = hudTextStyle,
+                    densityPx = density.density
+                )
+                lastHudSideHolder[0] = hudSide
+
+                // Compact `+` quick-order badge drawn AFTER HUD so it is always visible and unobscured
+                if (mainCrosshairY != null && !measureModeEnabled) {
+                    val placedChPill = placedMainPills.firstOrNull { it.id == "CROSSHAIR" }
+                    val badgeX = (plotW - quickOrderOffsetXPx).coerceIn(
+                        quickOrderBadgeRadiusPx + 2f,
+                        (plotW - quickOrderBadgeRadiusPx - 2f).coerceAtLeast(quickOrderBadgeRadiusPx + 2f)
+                    )
+                    val desiredBadgeY = placedChPill?.let { it.top + it.height / 2f } ?: mainCrosshairY
+                    val badgeY = desiredBadgeY.coerceIn(
+                        mainTop + quickOrderBadgeRadiusPx + 2f,
+                        (mainTop + mainH - quickOrderBadgeRadiusPx - 2f).coerceAtLeast(mainTop + quickOrderBadgeRadiusPx + 2f)
+                    )
+                    val badgeCenter = Offset(badgeX, badgeY)
+                    drawQuickOrderPlusBadge(
+                        center = badgeCenter,
+                        radiusPx = quickOrderBadgeRadiusPx,
+                        densityPx = density.density
+                    )
+                    layoutMetrics.quickOrderBadgeCenter = badgeCenter
+                    layoutMetrics.quickOrderBadgeRadiusPx = quickOrderBadgeRadiusPx
+                }
+            }
+
+            if (chTimePillSpan != null) {
+                val (tRes, tPillLeft, tPillW) = chTimePillSpan
                 val tPillH = tRes.size.height + pillPadV * 2f
-                val tPillLeft = (cx - tPillW / 2f).coerceIn(0f, (plotW - tPillW).coerceAtLeast(0f))
                 val tPillTop = (usableH + 1f).coerceAtMost((totalH - tPillH).coerceAtLeast(0f))
                 drawRoundRect(
                     color = StudioChartColors.CrosshairPillBg,
@@ -1259,6 +2129,8 @@ fun TradingChartCanvas(
                 )
                 drawText(tRes, topLeft = Offset(tPillLeft + pillPadH, tPillTop + pillPadV))
             }
+        } else {
+            lastHudSideHolder[0] = null
         }
     }
 }
@@ -1290,42 +2162,52 @@ private fun DrawScope.drawRavvOverlay(
     candles: List<OhlcvCandle>,
     start: Int,
     end: Int,
-    showLabels: Boolean,
+    settings: IndicatorSettings,
     xForIndex: (Int) -> Float,
     yForPrice: (Double) -> Float,
     textMeasurer: TextMeasurer,
     labelStyle: TextStyle
 ) {
-    // Cloud fills matching RAVV V1.2: fill(u2, u3, red 85%) & fill(l2, l3, blue 85%)
-    val shortExecCloud = Color(0x26FF0000L)
-    val longExecCloud = Color(0x260055FFL)
-    var i = start
-    while (i < end) {
-        val a = bars[i]
-        val b = bars[i + 1]
-        if (a.trendActive && b.trendActive && !b.newAnchor) {
-            if (a.upper2 != null && a.upper3 != null && b.upper2 != null && b.upper3 != null) {
-                val p = Path().apply {
-                    moveTo(xForIndex(i), yForPrice(a.upper2))
-                    lineTo(xForIndex(i + 1), yForPrice(b.upper2))
-                    lineTo(xForIndex(i + 1), yForPrice(b.upper3))
-                    lineTo(xForIndex(i), yForPrice(a.upper3))
-                    close()
+    val vwapColor = hexColor(settings.ravvVwapColorHex, 0xFFFFFFFFL)
+    val u1Color = hexColor(settings.ravvU1ColorHex, 0xB3FFAA00L)
+    val u2Color = hexColor(settings.ravvU2ColorHex, 0xE6FF5500L)
+    val u3Color = hexColor(settings.ravvU3ColorHex, 0xFFFF0000L)
+    val l1Color = hexColor(settings.ravvL1ColorHex, 0xB300FFAAL)
+    val l2Color = hexColor(settings.ravvL2ColorHex, 0xE600E6FFL)
+    val l3Color = hexColor(settings.ravvL3ColorHex, 0xFF0055FFL)
+
+    // Cloud fills matching RAVV V1.2: fill(u2, u3) & fill(l2, l3)
+    if (settings.ravvShowClouds) {
+        val shortExecCloud = u3Color.copy(alpha = 0.15f)
+        val longExecCloud = l3Color.copy(alpha = 0.15f)
+        var i = start
+        while (i < end) {
+            val a = bars[i]
+            val b = bars[i + 1]
+            if (a.trendActive && b.trendActive && !b.newAnchor) {
+                if (a.upper2 != null && a.upper3 != null && b.upper2 != null && b.upper3 != null) {
+                    val p = Path().apply {
+                        moveTo(xForIndex(i), yForPrice(a.upper2))
+                        lineTo(xForIndex(i + 1), yForPrice(b.upper2))
+                        lineTo(xForIndex(i + 1), yForPrice(b.upper3))
+                        lineTo(xForIndex(i), yForPrice(a.upper3))
+                        close()
+                    }
+                    drawPath(p, shortExecCloud)
                 }
-                drawPath(p, shortExecCloud)
-            }
-            if (a.lower2 != null && a.lower3 != null && b.lower2 != null && b.lower3 != null) {
-                val p = Path().apply {
-                    moveTo(xForIndex(i), yForPrice(a.lower2))
-                    lineTo(xForIndex(i + 1), yForPrice(b.lower2))
-                    lineTo(xForIndex(i + 1), yForPrice(b.lower3))
-                    lineTo(xForIndex(i), yForPrice(a.lower3))
-                    close()
+                if (a.lower2 != null && a.lower3 != null && b.lower2 != null && b.lower3 != null) {
+                    val p = Path().apply {
+                        moveTo(xForIndex(i), yForPrice(a.lower2))
+                        lineTo(xForIndex(i + 1), yForPrice(b.lower2))
+                        lineTo(xForIndex(i + 1), yForPrice(b.lower3))
+                        lineTo(xForIndex(i), yForPrice(a.lower3))
+                        close()
+                    }
+                    drawPath(p, longExecCloud)
                 }
-                drawPath(p, longExecCloud)
             }
+            i++
         }
-        i++
     }
 
     fun plotLine(color: Color, stroke: Float, getter: (RavvPoint) -> Double?) {
@@ -1354,15 +2236,17 @@ private fun DrawScope.drawRavvOverlay(
         drawPath(path, color, style = Stroke(width = stroke))
     }
 
-    plotLine(hexColor("#FFFFFF", 0xFFFFFFFFL), 2.2f) { it.adxVwap }
-    plotLine(hexColor("#B3FFAA00", 0xB3FFAA00L), 1.2f) { it.upper1 }
-    plotLine(hexColor("#E6FF5500", 0xE6FF5500L), 1.4f) { it.upper2 }
-    plotLine(hexColor("#FFFF0000", 0xFFFF0000L), 1.5f) { it.upper3 }
-    plotLine(hexColor("#B300FFAA", 0xB300FFAAL), 1.2f) { it.lower1 }
-    plotLine(hexColor("#E600E6FF", 0xE600E6FFL), 1.4f) { it.lower2 }
-    plotLine(hexColor("#FF0055FF", 0xFF0055FFL), 1.5f) { it.lower3 }
+    plotLine(vwapColor, 2.2f) { it.adxVwap }
+    if (settings.ravvShowBands) {
+        plotLine(u1Color, 1.2f) { it.upper1 }
+        plotLine(u2Color, 1.4f) { it.upper2 }
+        plotLine(u3Color, 1.5f) { it.upper3 }
+        plotLine(l1Color, 1.2f) { it.lower1 }
+        plotLine(l2Color, 1.4f) { it.lower2 }
+        plotLine(l3Color, 1.5f) { it.lower3 }
+    }
 
-    if (showLabels) {
+    if (settings.ravvShowLabels) {
         for (idx in start..end) {
             val b = bars[idx]
             if (!b.newAnchor && !b.trendEnded) continue
@@ -1384,14 +2268,50 @@ private fun DrawScope.drawPaneTitle(
     height: Float,
     plotW: Float,
     textMeasurer: TextMeasurer,
-    style: TextStyle
-) {
+    style: TextStyle,
+    showSettingsIcon: Boolean = false
+): Rect {
+    val res = textMeasurer.measure(title, style, maxLines = 1, softWrap = false)
+    val iconSlotW = if (showSettingsIcon) 14f * density else 0f
+    val pillW = min((plotW - 8f).coerceAtLeast(20f), res.size.width + 8f + iconSlotW)
+    val pillH = res.size.height + 4f
+    val pillLeft = 4f
+    val pillTop = top + 1f
+    val rect = Rect(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
     clipRect(left = 0f, top = top, right = plotW, bottom = top + height) {
-        drawText(
-            textMeasurer.measure(title, style, maxLines = 1, softWrap = false),
-            topLeft = Offset(6f, top + 2f)
+        drawRoundRect(
+            color = StudioChartColors.Bg.copy(alpha = 0.84f),
+            topLeft = Offset(rect.left, rect.top),
+            size = Size(rect.width, rect.height),
+            cornerRadius = CornerRadius(3f * density, 3f * density)
         )
+        if (showSettingsIcon) {
+            drawRoundRect(
+                color = StudioChartColors.Divider,
+                topLeft = Offset(rect.left, rect.top),
+                size = Size(rect.width, rect.height),
+                cornerRadius = CornerRadius(3f * density, 3f * density),
+                style = Stroke(width = 0.8f * density)
+            )
+        }
+        val textClipRight = if (showSettingsIcon) (rect.right - iconSlotW).coerceAtLeast(rect.left + 4f) else rect.right
+        clipRect(left = rect.left, top = rect.top, right = textClipRight, bottom = rect.bottom) {
+            drawText(res, topLeft = Offset(rect.left + 4f, rect.top + 2f))
+        }
+        if (showSettingsIcon && rect.width > iconSlotW + 8f) {
+            // Crisp compact 2-bar Tune/Settings glyph inside the clickable pane legend pill
+            val cx = rect.right - iconSlotW * 0.5f
+            val cy = rect.top + rect.height * 0.5f
+            val halfW = 4.2f * density
+            val rowOff = 2.0f * density
+            val iconCol = StudioChartColors.Sky.copy(alpha = 0.9f)
+            drawLine(iconCol, Offset(cx - halfW, cy - rowOff), Offset(cx + halfW, cy - rowOff), strokeWidth = 1.0f * density)
+            drawCircle(iconCol, radius = 1.5f * density, center = Offset(cx + halfW * 0.35f, cy - rowOff))
+            drawLine(iconCol, Offset(cx - halfW, cy + rowOff), Offset(cx + halfW, cy + rowOff), strokeWidth = 1.0f * density)
+            drawCircle(iconCol, radius = 1.5f * density, center = Offset(cx - halfW * 0.35f, cy + rowOff))
+        }
     }
+    return rect
 }
 
 private fun prepareSubPanePill(
@@ -1436,8 +2356,563 @@ private fun DrawScope.drawPreparedSubPanePill(
     }
 }
 
+private fun <T> resolveAlignedItem(
+    items: List<T>,
+    preferredIdx: Int,
+    targetOpenTimeMs: Long?,
+    timeSelector: (T) -> Long
+): T? = ChartCrosshairMath.resolveAlignedItemByTime(items, preferredIdx, targetOpenTimeMs, timeSelector)
+
+private fun isSubPaneTickOccluded(
+    tickTop: Float,
+    tickBottom: Float,
+    livePill: PreparedSubPanePill?,
+    crosshairPill: PreparedSubPanePill?
+): Boolean {
+    val hitLive = livePill != null && ChartCrosshairMath.overlapsVerticalRange(
+        tickTop, tickBottom, livePill.top, livePill.bottom, padPx = 1f
+    )
+    if (hitLive) return true
+    return crosshairPill != null && ChartCrosshairMath.overlapsVerticalRange(
+        tickTop, tickBottom, crosshairPill.top, crosshairPill.bottom, padPx = 1f
+    )
+}
+
+private fun prepareSubPaneCrosshairPill(
+    text: String,
+    desiredCenterY: Float,
+    paneTop: Float,
+    paneH: Float,
+    pillStyle: TextStyle,
+    textMeasurer: TextMeasurer
+): PreparedSubPanePill {
+    val res = textMeasurer.measure(text, pillStyle, maxLines = 1, softWrap = false)
+    val pillH = res.size.height + 4f
+    val pillTop = ChartCrosshairMath.clampAxisItemTop(
+        desiredTop = desiredCenterY - pillH / 2f,
+        paneTop = paneTop,
+        paneHeight = paneH,
+        itemHeight = pillH,
+        marginPx = 0f
+    )
+    return PreparedSubPanePill(
+        res = res,
+        bgColor = StudioChartColors.CrosshairPillBg,
+        top = pillTop,
+        height = pillH
+    )
+}
+
+private fun DrawScope.drawSubPaneCrosshairLine(
+    y: Float,
+    paneTop: Float,
+    paneH: Float,
+    plotW: Float,
+    strokePx: Float,
+    effect: PathEffect
+) {
+    val clampedY = y.coerceIn(paneTop, paneTop + paneH)
+    clipRect(left = 0f, top = paneTop, right = plotW, bottom = paneTop + paneH) {
+        drawLine(
+            color = StudioChartColors.CrosshairLine,
+            start = Offset(0f, clampedY),
+            end = Offset(plotW, clampedY),
+            strokeWidth = strokePx,
+            pathEffect = effect
+        )
+    }
+}
+
+private fun DrawScope.drawQuickOrderPlusBadge(
+    center: Offset,
+    radiusPx: Float,
+    densityPx: Float
+) {
+    drawCircle(
+        color = Color(0x66000000),
+        radius = radiusPx + 1.5f * densityPx,
+        center = center
+    )
+    drawCircle(
+        color = StudioChartColors.QuickOrderBg,
+        radius = radiusPx,
+        center = center
+    )
+    drawCircle(
+        color = StudioChartColors.QuickOrderBorder,
+        radius = radiusPx,
+        center = center,
+        style = Stroke(width = 1.2f * densityPx)
+    )
+    val arm = radiusPx * 0.45f
+    val strokeW = 1.8f * densityPx
+    drawLine(
+        color = Color.White,
+        start = Offset(center.x - arm, center.y),
+        end = Offset(center.x + arm, center.y),
+        strokeWidth = strokeW,
+        cap = StrokeCap.Round
+    )
+    drawLine(
+        color = Color.White,
+        start = Offset(center.x, center.y - arm),
+        end = Offset(center.x, center.y + arm),
+        strokeWidth = strokeW,
+        cap = StrokeCap.Round
+    )
+}
+
+private fun DrawScope.drawRangeMeasureOverlay(
+    candles: List<OhlcvCandle>,
+    pendingAnchor: Pair<Long, Double>?,
+    measureRange: ChartMeasureRange?,
+    pricePrecision: Int,
+    mainTop: Float,
+    mainH: Float,
+    plotW: Float,
+    xForIndex: (Int) -> Float,
+    yForPrice: (Double) -> Float,
+    dashedEffect: PathEffect,
+    textMeasurer: TextMeasurer,
+    primaryStyle: TextStyle,
+    secondaryStyle: TextStyle,
+    densityPx: Float
+) {
+    if (pendingAnchor != null && measureRange == null) {
+        val idx = ChartCrosshairMath.resolveNearestCandleIndex(candles, pendingAnchor.first) ?: return
+        val ax = xForIndex(idx)
+        val ay = yForPrice(pendingAnchor.second).coerceIn(mainTop, mainTop + mainH)
+        if (ax in 0f..plotW) {
+            drawLine(
+                color = StudioChartColors.Sky.copy(alpha = 0.85f),
+                start = Offset(ax, mainTop),
+                end = Offset(ax, mainTop + mainH),
+                strokeWidth = 1.2f * densityPx,
+                pathEffect = dashedEffect
+            )
+            drawCircle(
+                color = StudioChartColors.Sky,
+                radius = 4.5f * densityPx,
+                center = Offset(ax, ay)
+            )
+            val hintRes = textMeasurer.measure("Tap end bar", secondaryStyle, maxLines = 1, softWrap = false)
+            val padH = 6f * densityPx
+            val padV = 3f * densityPx
+            val boxW = hintRes.size.width + padH * 2f
+            val boxH = hintRes.size.height + padV * 2f
+            val boxL = (ax + 8f * densityPx).coerceIn(4f, (plotW - boxW - 4f).coerceAtLeast(4f))
+            val boxT = (ay - boxH / 2f).coerceIn(mainTop + 4f, (mainTop + mainH - boxH - 4f).coerceAtLeast(mainTop + 4f))
+            drawRoundRect(
+                color = StudioChartColors.HudCardBg,
+                topLeft = Offset(boxL, boxT),
+                size = Size(boxW, boxH),
+                cornerRadius = CornerRadius(4f * densityPx, 4f * densityPx)
+            )
+            drawRoundRect(
+                color = StudioChartColors.Sky,
+                topLeft = Offset(boxL, boxT),
+                size = Size(boxW, boxH),
+                cornerRadius = CornerRadius(4f * densityPx, 4f * densityPx),
+                style = Stroke(width = 1f * densityPx)
+            )
+            drawText(hintRes, topLeft = Offset(boxL + padH, boxT + padV))
+        }
+        return
+    }
+
+    val range = measureRange ?: return
+    val summary = ChartCrosshairMath.computeRangeMeasure(
+        candles = candles,
+        startOpenTimeMs = range.startOpenTimeMs,
+        startPrice = range.startPrice,
+        endOpenTimeMs = range.endOpenTimeMs,
+        endPrice = range.endPrice
+    ) ?: return
+    val sIdx = ChartCrosshairMath.resolveNearestCandleIndex(candles, range.startOpenTimeMs) ?: return
+    val eIdx = ChartCrosshairMath.resolveNearestCandleIndex(candles, range.endOpenTimeMs) ?: return
+    val rawX1 = xForIndex(sIdx)
+    val rawX2 = xForIndex(eIdx)
+    if (max(rawX1, rawX2) < 0f || min(rawX1, rawX2) > plotW) return
+
+    val x1 = rawX1.coerceIn(0f, plotW)
+    val x2 = rawX2.coerceIn(0f, plotW)
+    val y1 = yForPrice(range.startPrice).coerceIn(mainTop, mainTop + mainH)
+    val y2 = yForPrice(range.endPrice).coerceIn(mainTop, mainTop + mainH)
+
+    val boxLeft = min(x1, x2)
+    val boxRight = max(x1, x2)
+    val boxTop = min(y1, y2)
+    val boxBottom = max(y1, y2)
+    val boxW = max(2f * densityPx, boxRight - boxLeft)
+    val boxH = max(2f * densityPx, boxBottom - boxTop)
+
+    val accent = if (summary.isPositive) StudioChartColors.Bull else StudioChartColors.Bear
+    val badgeBg = if (summary.isPositive) StudioChartColors.RangeBadgePosBg else StudioChartColors.RangeBadgeNegBg
+
+    drawRect(
+        color = accent.copy(alpha = 0.16f),
+        topLeft = Offset(boxLeft, boxTop),
+        size = Size(boxW, boxH)
+    )
+    drawRect(
+        color = accent.copy(alpha = 0.85f),
+        topLeft = Offset(boxLeft, boxTop),
+        size = Size(boxW, boxH),
+        style = Stroke(width = 1.1f * densityPx)
+    )
+
+    // Mid-axes guide lines inside range box
+    val midX = (boxLeft + boxRight) / 2f
+    val midY = (boxTop + boxBottom) / 2f
+    drawLine(accent.copy(alpha = 0.55f), Offset(boxLeft, midY), Offset(boxRight, midY), strokeWidth = 1f * densityPx, pathEffect = dashedEffect)
+    drawLine(accent.copy(alpha = 0.55f), Offset(midX, boxTop), Offset(midX, boxBottom), strokeWidth = 1f * densityPx, pathEffect = dashedEffect)
+
+    // Start & end anchor dots
+    drawCircle(accent, radius = 3.2f * densityPx, center = Offset(x1, y1))
+    drawCircle(accent, radius = 3.8f * densityPx, center = Offset(x2, y2))
+
+    // Centered floating measurement pill
+    val (line1, line2) = ChartCrosshairMath.formatRangeBadgeLines(summary, pricePrecision)
+    val res1 = textMeasurer.measure(line1, primaryStyle, maxLines = 1, softWrap = false)
+    val res2 = textMeasurer.measure(line2, secondaryStyle, maxLines = 1, softWrap = false)
+    val padH = 8f * densityPx
+    val padV = 5f * densityPx
+    val gapV = 2f * densityPx
+    val pillW = max(res1.size.width, res2.size.width) + padH * 2f
+    val pillH = res1.size.height + res2.size.height + gapV + padV * 2f
+    val pillLeft = (midX - pillW / 2f).coerceIn(4f, (plotW - pillW - 4f).coerceAtLeast(4f))
+    val pillTop = (midY - pillH / 2f).coerceIn(mainTop + 4f, (mainTop + mainH - pillH - 4f).coerceAtLeast(mainTop + 4f))
+    val corner = CornerRadius(5f * densityPx, 5f * densityPx)
+
+    drawRoundRect(
+        color = badgeBg,
+        topLeft = Offset(pillLeft, pillTop),
+        size = Size(pillW, pillH),
+        cornerRadius = corner
+    )
+    drawRoundRect(
+        color = accent,
+        topLeft = Offset(pillLeft, pillTop),
+        size = Size(pillW, pillH),
+        cornerRadius = corner,
+        style = Stroke(width = 1.2f * densityPx)
+    )
+    clipRect(left = pillLeft, top = pillTop, right = pillLeft + pillW, bottom = pillTop + pillH) {
+        drawText(res1, topLeft = Offset(pillLeft + (pillW - res1.size.width) / 2f, pillTop + padV))
+        drawText(
+            res2,
+            topLeft = Offset(pillLeft + (pillW - res2.size.width) / 2f, pillTop + padV + res1.size.height + gapV)
+        )
+    }
+}
+
+private fun DrawScope.drawFloatingCrosshairHud(
+    candle: OhlcvCandle,
+    utcTimeLabel: String,
+    pricePrecision: Int,
+    livePrice: Double?,
+    crosshairPrice: Double?,
+    pane2Mode: Pane2Mode,
+    pane3Mode: Pane3Mode,
+    paneSettings: ChartPaneSettings,
+    indicatorSettings: IndicatorSettings,
+    alignedBar: AlignedPaneBar?,
+    tsiPoint: TsiPoint?,
+    ritPoint: RawIntensityPoint?,
+    crosshairX: Float,
+    plotW: Float,
+    mainTop: Float,
+    mainH: Float,
+    topOffsetPx: Float,
+    marginPx: Float,
+    rightMarginPx: Float,
+    previousSide: HudHorizontalSide?,
+    hysteresisPx: Float,
+    textMeasurer: TextMeasurer,
+    baseStyle: TextStyle,
+    densityPx: Float
+): HudHorizontalSide {
+    val barMetrics = ChartCrosshairMath.computeBarMetrics(candle)
+    val isBull = candle.close >= candle.open
+    val dirCol = if (isBull) StudioChartColors.Bull else StudioChartColors.Bear
+    val mutedSpan = SpanStyle(color = StudioChartColors.HudLabelMuted)
+    val valueSpan = SpanStyle(color = Color(0xFFF8FAFC), fontWeight = FontWeight.SemiBold)
+
+    val padH = 7f * densityPx
+    val padV = 5f * densityPx
+    val lineGap = 2f * densityPx
+    val maxCardW = (plotW - marginPx - rightMarginPx).coerceAtLeast(40f)
+    val maxInnerW = (maxCardW - padH * 2f).coerceAtLeast(24f)
+
+    val measured = ArrayList<TextLayoutResult>(8)
+    fun addSingleOrSplit(combined: AnnotatedString, first: AnnotatedString, second: AnnotatedString) {
+        val fullRes = textMeasurer.measure(combined, baseStyle, maxLines = 1, softWrap = false)
+        if (fullRes.size.width <= maxInnerW) {
+            measured.add(fullRes)
+        } else {
+            measured.add(textMeasurer.measure(first, baseStyle, maxLines = 1, softWrap = false))
+            measured.add(textMeasurer.measure(second, baseStyle, maxLines = 1, softWrap = false))
+        }
+    }
+
+    // Line 1: UTC timestamp + bar Δ% + vs Live %
+    val refP = crosshairPrice ?: candle.close
+    val vsLive = livePrice?.let { ChartCrosshairMath.computePctFromLivePrice(refP, it) }
+    val utcPart = buildAnnotatedString {
+        withStyle(SpanStyle(color = Color(0xFFE2E8F0), fontWeight = FontWeight.Bold)) {
+            append(utcTimeLabel)
+        }
+    }
+    val deltaPart = buildAnnotatedString {
+        var added = false
+        barMetrics.changePct?.let { pct ->
+            withStyle(SpanStyle(color = if (pct >= 0.0) StudioChartColors.Bull else StudioChartColors.Bear, fontWeight = FontWeight.Bold)) {
+                append(String.format(Locale.US, "%+.2f%%", pct))
+            }
+            added = true
+        }
+        if (vsLive != null) {
+            if (added) append("  ")
+            withStyle(mutedSpan) { append("Live ") }
+            withStyle(SpanStyle(color = if (vsLive >= 0.0) StudioChartColors.CrosshairDeltaPos else StudioChartColors.CrosshairDeltaNeg, fontWeight = FontWeight.SemiBold)) {
+                append(String.format(Locale.US, "%+.2f%%", vsLive))
+            }
+        }
+    }
+    if (deltaPart.isNotEmpty()) {
+        val combined1 = buildAnnotatedString {
+            append(utcPart)
+            append("  ")
+            append(deltaPart)
+        }
+        addSingleOrSplit(combined1, utcPart, deltaPart)
+    } else {
+        measured.add(textMeasurer.measure(utcPart, baseStyle, maxLines = 1, softWrap = false))
+    }
+
+    // Line 2: O / H / L / C (splits cleanly into O/H and L/C on narrow viewports or 8-decimal prices)
+    val ohPart = buildAnnotatedString {
+        withStyle(mutedSpan) { append("O ") }
+        withStyle(valueSpan) { append(formatPriceShort(candle.open, pricePrecision)) }
+        withStyle(mutedSpan) { append("  H ") }
+        withStyle(valueSpan) { append(formatPriceShort(candle.high, pricePrecision)) }
+    }
+    val lcPart = buildAnnotatedString {
+        withStyle(mutedSpan) { append("L ") }
+        withStyle(valueSpan) { append(formatPriceShort(candle.low, pricePrecision)) }
+        withStyle(mutedSpan) { append("  C ") }
+        withStyle(SpanStyle(color = dirCol, fontWeight = FontWeight.Bold)) {
+            append(formatPriceShort(candle.close, pricePrecision))
+        }
+    }
+    val ohlcCombined = buildAnnotatedString {
+        append(ohPart)
+        append("  ")
+        append(lcPart)
+    }
+    addSingleOrSplit(ohlcCombined, ohPart, lcPart)
+
+    // Line 3: Volume & Taker Buy %
+    val volLine = buildAnnotatedString {
+        withStyle(mutedSpan) { append("Vol ") }
+        withStyle(valueSpan) { append(ChartCrosshairMath.formatVolumeCompact(candle.volume)) }
+        barMetrics.takerBuyPct?.let { tb ->
+            withStyle(mutedSpan) { append("  TB ") }
+            withStyle(SpanStyle(color = if (tb >= 50.0) StudioChartColors.Bull else StudioChartColors.Bear, fontWeight = FontWeight.SemiBold)) {
+                append(String.format(Locale.US, "%.1f%%", tb))
+            }
+        }
+        barMetrics.netDelta?.let { nd ->
+            withStyle(mutedSpan) { append("  Δ ") }
+            val sign = if (nd >= 0.0) "+" else "-"
+            withStyle(SpanStyle(color = if (nd >= 0.0) StudioChartColors.Bull else StudioChartColors.Bear)) {
+                append("$sign${ChartCrosshairMath.formatVolumeCompact(abs(nd))}")
+            }
+        }
+    }
+    measured.add(textMeasurer.measure(volLine, baseStyle, maxLines = 1, softWrap = false))
+
+    // Line 4: Active Pane 2 & Pane 3 exact hovered-bar readouts (respecting pane & indicator toggles)
+    val p2Label: String? = if (!paneSettings.showPane2) {
+        null
+    } else {
+        when (pane2Mode) {
+            Pane2Mode.OI_FLOW -> {
+                val parts = buildList {
+                    if (paneSettings.showOiDeltaHist) {
+                        val oiStr = alignedBar?.oiDeltaPercent?.takeIf { it.isFinite() }?.let {
+                            ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT)
+                        } ?: "—"
+                        add("OIΔ $oiStr")
+                    }
+                    if (paneSettings.showOi20Line) {
+                        val oi20Str = alignedBar?.oiDelta20Pct?.takeIf { it.isFinite() }?.let {
+                            ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT)
+                        } ?: "—"
+                        add("OI20 $oi20Str")
+                    }
+                    if (paneSettings.showOfDeltaLine) {
+                        val ofStr = alignedBar?.ofDeltaPct?.takeIf { it.isFinite() }?.let {
+                            ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT)
+                        } ?: "—"
+                        add("OFΔ $ofStr")
+                    }
+                    if (paneSettings.showEffortLine) {
+                        val effStr = alignedBar?.ofEffortRatio?.takeIf { it.isFinite() }?.let {
+                            String.format(Locale.US, "%.2fx", it)
+                        } ?: "—"
+                        add("Eff $effStr")
+                    }
+                }
+                if (parts.isEmpty()) "OI+Flow off" else parts.joinToString("  ")
+            }
+            Pane2Mode.RAW_INTENSITY -> if (!indicatorSettings.rawEnabled) {
+                "RIT off"
+            } else {
+                "RIT ${ritPoint?.rawMovePct?.let { String.format(Locale.US, "%.2f%%", it) } ?: "—"}"
+            }
+            Pane2Mode.TSI -> if (!indicatorSettings.tsiEnabled) {
+                "TSI off"
+            } else {
+                "TSI ${tsiPoint?.tsi?.let { String.format(Locale.US, "%.1f", it) } ?: "—"}"
+            }
+        }
+    }
+    val p3Label: String? = if (!paneSettings.showPane3) {
+        null
+    } else {
+        when (pane3Mode) {
+            Pane3Mode.SMPE_RATIO -> "SMPE ${alignedBar?.smpeCapitalRatio?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.2fx", it) } ?: "—"}"
+            Pane3Mode.FUNDING -> "Fund ${alignedBar?.oiFundingRatePct?.takeIf { it.isFinite() }?.let { ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT) } ?: "—"}"
+            Pane3Mode.BASIS -> "Basis ${alignedBar?.oiMarkIndexBasisPct?.takeIf { it.isFinite() }?.let { ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT) } ?: "—"}"
+            Pane3Mode.VALT_SCALE -> "VALT ${alignedBar?.valtVolScaleFactor?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.2fx", it) } ?: "—"}"
+            Pane3Mode.CROWDING -> "Crowd ${alignedBar?.crowdingRiskScore?.toString() ?: "—"}"
+            Pane3Mode.TSI -> if (!indicatorSettings.tsiEnabled) {
+                "TSI off"
+            } else {
+                "TSI ${tsiPoint?.tsi?.let { String.format(Locale.US, "%.1f", it) } ?: "—"}"
+            }
+            Pane3Mode.RAW_INTENSITY -> if (!indicatorSettings.rawEnabled) {
+                "RIT off"
+            } else {
+                "RIT ${ritPoint?.rawMovePct?.let { String.format(Locale.US, "%.2f%%", it) } ?: "—"}"
+            }
+        }
+    }
+    val p2Part = p2Label?.let { lbl ->
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = StudioChartColors.Sky, fontWeight = FontWeight.SemiBold)) {
+                append(lbl)
+            }
+        }
+    }
+    val p3Part = p3Label?.let { lbl ->
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = StudioChartColors.Cyan, fontWeight = FontWeight.SemiBold)) {
+                append(lbl)
+            }
+        }
+    }
+    when {
+        p2Part != null && p3Part != null -> {
+            val p2p3Combined = buildAnnotatedString {
+                append(p2Part)
+                withStyle(mutedSpan) { append("  ·  ") }
+                append(p3Part)
+            }
+            addSingleOrSplit(p2p3Combined, p2Part, p3Part)
+        }
+        p2Part != null -> measured.add(textMeasurer.measure(p2Part, baseStyle, maxLines = 1, softWrap = false))
+        p3Part != null -> measured.add(textMeasurer.measure(p3Part, baseStyle, maxLines = 1, softWrap = false))
+    }
+
+    // Line 5: Stage & S/T/I/C/TR scores if available for that bar
+    if (alignedBar != null) {
+        val stage = alignedBar.confirmedStage
+        val stageCol = when {
+            stage.contains("BULL") -> StudioChartColors.Bull
+            stage.contains("BEAR") -> StudioChartColors.Bear
+            else -> StudioChartColors.Gold
+        }
+        val hasScores = alignedBar.structuralDirectionScore != null ||
+            alignedBar.tacticalDirectionScore != null ||
+            alignedBar.inventoryScore != null ||
+            alignedBar.crowdingRiskScore != null ||
+            alignedBar.tradeabilityScore != null
+        val stagePart = buildAnnotatedString {
+            withStyle(SpanStyle(color = stageCol, fontWeight = FontWeight.Bold)) {
+                append(stage)
+            }
+        }
+        if (hasScores) {
+            val scoresPart = buildAnnotatedString {
+                withStyle(mutedSpan) { append("S/T/I/C/TR ") }
+                val s = alignedBar.structuralDirectionScore?.toString() ?: "—"
+                val t = alignedBar.tacticalDirectionScore?.toString() ?: "—"
+                val inv = alignedBar.inventoryScore?.toString() ?: "—"
+                val c = alignedBar.crowdingRiskScore?.toString() ?: "—"
+                val tr = alignedBar.tradeabilityScore?.toString() ?: "—"
+                withStyle(valueSpan) { append("$s/$t/$inv/$c/$tr") }
+            }
+            val stageCombined = buildAnnotatedString {
+                append(stagePart)
+                append("  ")
+                append(scoresPart)
+            }
+            addSingleOrSplit(stageCombined, stagePart, scoresPart)
+        } else {
+            measured.add(textMeasurer.measure(stagePart, baseStyle, maxLines = 1, softWrap = false))
+        }
+    }
+
+    val maxTextW = measured.maxOfOrNull { it.size.width.toFloat() } ?: 0f
+    val cardW = min(maxTextW + padH * 2f, maxCardW)
+    val cardH = measured.sumOf { it.size.height }.toFloat() + lineGap * (measured.size - 1).coerceAtLeast(0) + padV * 2f
+
+    val placement = ChartCrosshairMath.computeFloatingHudPlacement(
+        crosshairX = crosshairX,
+        plotW = plotW,
+        hudWidthPx = cardW,
+        marginPx = marginPx,
+        previousSide = previousSide,
+        hysteresisPx = hysteresisPx,
+        rightMarginPx = rightMarginPx
+    )
+    val cardLeft = placement.leftPx
+    val maxCardTop = (mainTop + mainH - cardH - 4f).coerceAtLeast(mainTop + 2f)
+    val cardTop = (mainTop + topOffsetPx).coerceIn(mainTop + 2f, maxCardTop)
+    val corner = CornerRadius(6f * densityPx, 6f * densityPx)
+
+    drawRoundRect(
+        color = StudioChartColors.HudCardBg,
+        topLeft = Offset(cardLeft, cardTop),
+        size = Size(cardW, cardH),
+        cornerRadius = corner
+    )
+    drawRoundRect(
+        color = StudioChartColors.HudCardBorder,
+        topLeft = Offset(cardLeft, cardTop),
+        size = Size(cardW, cardH),
+        cornerRadius = corner,
+        style = Stroke(width = 1f * densityPx)
+    )
+    clipRect(left = cardLeft, top = cardTop, right = cardLeft + cardW, bottom = cardTop + cardH) {
+        var curY = cardTop + padV
+        for (res in measured) {
+            drawText(res, topLeft = Offset(cardLeft + padH, curY))
+            curY += res.size.height + lineGap
+        }
+    }
+    return placement.side
+}
+
 private fun DrawScope.drawOiFlowPane(
+    paneId: CrosshairPane,
     bars: List<AlignedPaneBar>,
+    paneSettings: ChartPaneSettings,
+    showLivePill: Boolean,
+    activeIdx: Int,
+    activeOpenTimeMs: Long?,
     start: Int,
     end: Int,
     top: Float,
@@ -1445,14 +2920,74 @@ private fun DrawScope.drawOiFlowPane(
     plotW: Float,
     xForIndex: (Int) -> Float,
     textMeasurer: TextMeasurer,
-    rightAxis: RightAxisStyle
+    rightAxis: RightAxisStyle,
+    crosshairValue: Double?,
+    crosshairStrokePx: Float,
+    crosshairEffect: PathEffect,
+    pillStyle: TextStyle,
+    onMetricsUpdated: (PaneScaleMetrics) -> Unit,
+    onHeaderRectUpdated: (Rect) -> Unit
 ) {
-    drawPaneTitle("OIΔ% (hist) · OI20% (sky) · OFΔ% (gold)", top, height, plotW, textMeasurer, rightAxis.axisStyle)
-    if (bars.isEmpty()) return
+    val showOiDelta = paneSettings.showOiDeltaHist
+    val showOi20 = paneSettings.showOi20Line
+    val showOfDelta = paneSettings.showOfDeltaLine
+    val showEffort = paneSettings.showEffortLine
+    val anySeriesEnabled = showOiDelta || showOi20 || showOfDelta || showEffort
+
+    val activeBar = resolveAlignedItem(bars, activeIdx, activeOpenTimeMs) { it.openTimeMs }
+    val legend = if (!anySeriesEnabled) {
+        "OI + Flow (All series hidden)"
+    } else if (activeBar != null) {
+        val parts = buildList {
+            if (showOiDelta) {
+                val oiStr = activeBar.oiDeltaPercent?.takeIf { it.isFinite() }?.let {
+                    ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT)
+                } ?: "—"
+                add("OIΔ $oiStr")
+            }
+            if (showOi20) {
+                val oi20Str = activeBar.oiDelta20Pct?.takeIf { it.isFinite() }?.let {
+                    ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT)
+                } ?: "—"
+                add("OI20 $oi20Str")
+            }
+            if (showOfDelta) {
+                val ofStr = activeBar.ofDeltaPct.takeIf { it.isFinite() }?.let {
+                    ChartCrosshairMath.formatSubPaneValue(it, SubPaneValueFormat.SIGNED_PERCENT)
+                } ?: "—"
+                add("OFΔ $ofStr")
+            }
+            if (showEffort) {
+                val effStr = activeBar.ofEffortRatio?.takeIf { it.isFinite() }?.let {
+                    String.format(Locale.US, "%.2fx", it)
+                } ?: "—"
+                add("Eff $effStr")
+            }
+        }
+        parts.joinToString(" · ")
+    } else {
+        val parts = buildList {
+            if (showOiDelta) add("OIΔ%")
+            if (showOi20) add("OI20%")
+            if (showOfDelta) add("OFΔ%")
+            if (showEffort) add("Eff")
+        }
+        parts.joinToString(" · ")
+    }
+
+    if (!anySeriesEnabled || bars.isEmpty()) {
+        onHeaderRectUpdated(drawPaneTitle(legend, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+        onMetricsUpdated(PaneScaleMetrics(pane = paneId, paneTop = top, paneH = height, minVal = 0.0, maxVal = 0.0))
+        return
+    }
 
     val safeStart = max(0, start)
     val safeEnd = min(end, bars.lastIndex)
-    if (safeEnd < safeStart) return
+    if (safeEnd < safeStart) {
+        onHeaderRectUpdated(drawPaneTitle(legend, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+        onMetricsUpdated(PaneScaleMetrics(pane = paneId, paneTop = top, paneH = height, minVal = 0.0, maxVal = 0.0))
+        return
+    }
 
     var hasVisibleOi = false
     var maxAbsOi = 0.5
@@ -1460,19 +2995,28 @@ private fun DrawScope.drawOiFlowPane(
     var maxEffort = 2.0
     for (i in safeStart..safeEnd) {
         val b = bars[i]
-        b.oiDeltaPercent?.takeIf { it.isFinite() }?.let {
-            hasVisibleOi = true
-            if (abs(it) > maxAbsOi) maxAbsOi = abs(it)
+        if (showOiDelta) {
+            b.oiDeltaPercent?.takeIf { it.isFinite() }?.let {
+                hasVisibleOi = true
+                if (abs(it) > maxAbsOi) maxAbsOi = abs(it)
+            }
         }
-        b.oiDelta20Pct?.takeIf { it.isFinite() }?.let {
-            hasVisibleOi = true
-            if (abs(it) > maxAbsOi) maxAbsOi = abs(it)
+        if (showOi20) {
+            b.oiDelta20Pct?.takeIf { it.isFinite() }?.let {
+                hasVisibleOi = true
+                if (abs(it) > maxAbsOi) maxAbsOi = abs(it)
+            }
         }
-        if (b.ofDeltaPct.isFinite() && abs(b.ofDeltaPct) > maxAbsFlow) maxAbsFlow = abs(b.ofDeltaPct)
-        b.ofEffortRatio?.takeIf { it.isFinite() }?.let { if (it > maxEffort) maxEffort = it }
+        if (showOfDelta && b.ofDeltaPct.isFinite() && abs(b.ofDeltaPct) > maxAbsFlow) {
+            maxAbsFlow = abs(b.ofDeltaPct)
+        }
+        if (showEffort) {
+            b.ofEffortRatio?.takeIf { it.isFinite() }?.let { if (it > maxEffort) maxEffort = it }
+        }
     }
     maxAbsOi *= 1.15
     maxAbsFlow *= 1.15
+    maxEffort *= 1.10
     val pTop = top + 14f
     val pH = (height - 18f).coerceAtLeast(20f)
     val zeroY = pTop + pH / 2f
@@ -1481,77 +3025,162 @@ private fun DrawScope.drawOiFlowPane(
     fun yForFlow(v: Double): Float = zeroY - ((v / maxAbsFlow).toFloat() * (pH / 2f))
     fun yForEffort(v: Double): Float = pTop + pH - ((v.coerceAtLeast(0.0) / maxEffort).toFloat() * pH)
 
-    // Prepare live pill up front so occluded axis ticks don't peek partially behind the pill
+    val effortOnlyAxis = !hasVisibleOi && !showOfDelta && showEffort
+    val axisMaxAbs = if (hasVisibleOi || !showOfDelta) maxAbsOi else maxAbsFlow
+    fun yForSymAxis(v: Double): Float = zeroY - ((v / axisMaxAbs).toFloat() * (pH / 2f))
+
+    val ticks = if (effortOnlyAxis) {
+        ChartCrosshairMath.computeNiceTicks(0.0, maxEffort, targetCount = 4)
+    } else {
+        ChartCrosshairMath.computeNiceTicks(-axisMaxAbs, axisMaxAbs, targetCount = 3)
+    }
+    val tickStep = if (ticks.size >= 2) abs(ticks[1] - ticks[0]) else if (effortOnlyAxis) maxEffort else axisMaxAbs
+    val paneMetrics = PaneScaleMetrics(
+        pane = paneId,
+        paneTop = top,
+        paneH = height,
+        plotTop = pTop,
+        plotH = pH,
+        minVal = if (effortOnlyAxis) 0.0 else -axisMaxAbs,
+        maxVal = if (effortOnlyAxis) maxEffort else axisMaxAbs,
+        tickStep = tickStep
+    )
+    onMetricsUpdated(paneMetrics)
+
+    // Prepare live pill strictly matching the active right-axis scale (so OFΔ% never lands on an OI axis)
     val latestBar = bars.lastOrNull()
-    val livePill: PreparedSubPanePill? = latestBar?.let { bar ->
-        val oiLive = bar.oiDeltaPercent?.takeIf { it.isFinite() }
-        val oi20Live = bar.oiDelta20Pct?.takeIf { it.isFinite() }
-        val ofLive = bar.ofDeltaPct.takeIf { it.isFinite() }
+    val livePill: PreparedSubPanePill? = if (showLivePill) {
         val spec: Triple<String, Float, Color>? = when {
-            oiLive != null -> Triple(
-                String.format(Locale.US, if (abs(oiLive) >= 10.0) "%+.1f%%" else "%+.2f%%", oiLive),
-                yForOi(oiLive.coerceIn(-maxAbsOi, maxAbsOi)),
-                if (oiLive >= 0.0) StudioChartColors.Bull else StudioChartColors.Bear
-            )
-            oi20Live != null -> Triple(
-                String.format(Locale.US, if (abs(oi20Live) >= 10.0) "%+.1f%%" else "%+.2f%%", oi20Live),
-                yForOi(oi20Live.coerceIn(-maxAbsOi, maxAbsOi)),
-                StudioChartColors.Sky
-            )
-            ofLive != null -> Triple(
-                String.format(Locale.US, if (abs(ofLive) >= 10.0) "%+.1f%%" else "%+.2f%%", ofLive),
-                yForFlow(ofLive.coerceIn(-maxAbsFlow, maxAbsFlow)),
-                StudioChartColors.Gold
-            )
+            effortOnlyAxis -> {
+                val effLive = latestBar?.ofEffortRatio?.takeIf { it.isFinite() }
+                    ?: (safeEnd downTo safeStart).firstNotNullOfOrNull { bars[it].ofEffortRatio?.takeIf { v -> v.isFinite() } }
+                effLive?.let {
+                    Triple(
+                        String.format(Locale.US, "%.2fx", it),
+                        yForEffort(it.coerceIn(0.0, maxEffort)),
+                        StudioChartColors.Purple
+                    )
+                }
+            }
+            hasVisibleOi -> {
+                val oiLive = if (showOiDelta) {
+                    latestBar?.oiDeltaPercent?.takeIf { it.isFinite() }
+                        ?: (safeEnd downTo safeStart).firstNotNullOfOrNull { bars[it].oiDeltaPercent?.takeIf { v -> v.isFinite() } }
+                } else null
+                val oi20Live = if (showOi20) {
+                    latestBar?.oiDelta20Pct?.takeIf { it.isFinite() }
+                        ?: (safeEnd downTo safeStart).firstNotNullOfOrNull { bars[it].oiDelta20Pct?.takeIf { v -> v.isFinite() } }
+                } else null
+                when {
+                    oiLive != null -> Triple(
+                        String.format(Locale.US, if (abs(oiLive) >= 10.0) "%+.1f%%" else "%+.2f%%", oiLive),
+                        yForOi(oiLive.coerceIn(-maxAbsOi, maxAbsOi)),
+                        if (oiLive >= 0.0) StudioChartColors.Bull else StudioChartColors.Bear
+                    )
+                    oi20Live != null -> Triple(
+                        String.format(Locale.US, if (abs(oi20Live) >= 10.0) "%+.1f%%" else "%+.2f%%", oi20Live),
+                        yForOi(oi20Live.coerceIn(-maxAbsOi, maxAbsOi)),
+                        StudioChartColors.Sky
+                    )
+                    else -> null
+                }
+            }
+            showOfDelta -> {
+                val ofLive = latestBar?.ofDeltaPct?.takeIf { it.isFinite() }
+                ofLive?.let {
+                    Triple(
+                        String.format(Locale.US, if (abs(it) >= 10.0) "%+.1f%%" else "%+.2f%%", it),
+                        yForFlow(it.coerceIn(-maxAbsFlow, maxAbsFlow)),
+                        StudioChartColors.Gold
+                    )
+                }
+            }
             else -> null
         }
         spec?.let { (txt, cy, col) ->
             prepareSubPanePill(txt, cy, top, height, col, rightAxis, textMeasurer)
         }
-    }
+    } else null
 
-    // Symmetric nice +max / 0% / -max right-axis scale matching active series (OI when available, Flow fallback otherwise)
-    val axisMaxAbs = if (hasVisibleOi) maxAbsOi else maxAbsFlow
-    fun yForAxis(v: Double): Float = zeroY - ((v / axisMaxAbs).toFloat() * (pH / 2f))
-
-    drawLine(
-        StudioChartColors.GridRef,
-        Offset(0f, zeroY),
-        Offset(plotW, zeroY),
-        strokeWidth = 1f,
-        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
-    )
-
-    val symTicks = ChartCrosshairMath.computeNiceTicks(-axisMaxAbs, axisMaxAbs, targetCount = 3)
-    val symStep = if (symTicks.size >= 2) abs(symTicks[1] - symTicks[0]) else axisMaxAbs
-    val symDecimals = if (symStep >= 10.0 && abs(symStep - round(symStep)) < 1e-6) {
-        0
-    } else {
-        max(1, ChartCrosshairMath.decimalsForStep(symStep, maxDecimals = 2))
-    }
-
-    var lastLabelBottom = Float.NEGATIVE_INFINITY
-    for (tick in symTicks.asReversed()) {
-        val isZero = abs(tick) < 1e-9
-        val y = if (isZero) zeroY else yForAxis(tick)
-        if (!isZero) {
-            drawLine(StudioChartColors.Grid, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f)
-        }
-        val txt = if (isZero) "0%" else String.format(Locale.US, "%+.${symDecimals}f%%", tick)
-        val res = textMeasurer.measure(txt, rightAxis.axisStyle, maxLines = 1, softWrap = false)
-        val labelTop = ChartCrosshairMath.clampAxisItemTop(
-            desiredTop = y - res.size.height / 2f,
+    val chY = crosshairValue?.let { ChartCrosshairMath.yForSubPaneValue(it, paneMetrics) }
+    val crosshairPill = if (crosshairValue != null && chY != null) {
+        val chFmt = if (effortOnlyAxis) SubPaneValueFormat.MULTIPLIER_X else SubPaneValueFormat.SIGNED_PERCENT
+        prepareSubPaneCrosshairPill(
+            text = ChartCrosshairMath.formatSubPaneValue(crosshairValue, chFmt, tickStep),
+            desiredCenterY = chY,
             paneTop = top,
-            paneHeight = height,
-            itemHeight = res.size.height.toFloat(),
-            marginPx = 2f
+            paneH = height,
+            pillStyle = pillStyle,
+            textMeasurer = textMeasurer
         )
-        val occluded = livePill != null && ChartCrosshairMath.overlapsVerticalRange(
-            labelTop, labelTop + res.size.height, livePill.top, livePill.bottom, padPx = 1f
+    } else null
+
+    if (effortOnlyAxis) {
+        if (1.0 in 0.0..maxEffort) {
+            val oneY = yForEffort(1.0)
+            drawLine(
+                StudioChartColors.GridRef,
+                Offset(0f, oneY),
+                Offset(plotW, oneY),
+                strokeWidth = 1f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
+            )
+        }
+        var lastLabelBottom = Float.NEGATIVE_INFINITY
+        for (tick in ticks.asReversed()) {
+            val y = yForEffort(tick)
+            drawLine(StudioChartColors.Grid, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f)
+            val txt = ChartCrosshairMath.formatMetricAxisValue(tick, tickStep, "x", isLivePill = false)
+            val res = textMeasurer.measure(txt, rightAxis.axisStyle, maxLines = 1, softWrap = false)
+            val labelTop = ChartCrosshairMath.clampAxisItemTop(
+                desiredTop = y - res.size.height / 2f,
+                paneTop = top,
+                paneHeight = height,
+                itemHeight = res.size.height.toFloat(),
+                marginPx = 2f
+            )
+            val occluded = isSubPaneTickOccluded(labelTop, labelTop + res.size.height, livePill, crosshairPill)
+            if (!occluded && labelTop >= lastLabelBottom + 1f) {
+                drawText(res, topLeft = Offset(rightAxis.axisLabelX, labelTop))
+                lastLabelBottom = labelTop + res.size.height
+            }
+        }
+    } else {
+        drawLine(
+            StudioChartColors.GridRef,
+            Offset(0f, zeroY),
+            Offset(plotW, zeroY),
+            strokeWidth = 1f,
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
         )
-        if (!occluded && labelTop >= lastLabelBottom + 1f) {
-            drawText(res, topLeft = Offset(rightAxis.axisLabelX, labelTop))
-            lastLabelBottom = labelTop + res.size.height
+
+        val symDecimals = if (tickStep >= 10.0 && abs(tickStep - round(tickStep)) < 1e-6) {
+            0
+        } else {
+            max(1, ChartCrosshairMath.decimalsForStep(tickStep, maxDecimals = 2))
+        }
+
+        var lastLabelBottom = Float.NEGATIVE_INFINITY
+        for (tick in ticks.asReversed()) {
+            val isZero = abs(tick) < 1e-9
+            val y = if (isZero) zeroY else yForSymAxis(tick)
+            if (!isZero) {
+                drawLine(StudioChartColors.Grid, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f)
+            }
+            val txt = if (isZero) "0%" else String.format(Locale.US, "%+.${symDecimals}f%%", tick)
+            val res = textMeasurer.measure(txt, rightAxis.axisStyle, maxLines = 1, softWrap = false)
+            val labelTop = ChartCrosshairMath.clampAxisItemTop(
+                desiredTop = y - res.size.height / 2f,
+                paneTop = top,
+                paneHeight = height,
+                itemHeight = res.size.height.toFloat(),
+                marginPx = 2f
+            )
+            val occluded = isSubPaneTickOccluded(labelTop, labelTop + res.size.height, livePill, crosshairPill)
+            if (!occluded && labelTop >= lastLabelBottom + 1f) {
+                drawText(res, topLeft = Offset(rightAxis.axisLabelX, labelTop))
+                lastLabelBottom = labelTop + res.size.height
+            }
         }
     }
 
@@ -1567,44 +3196,62 @@ private fun DrawScope.drawOiFlowPane(
         for (i in safeStart..safeEnd) {
             val b = bars[i]
             val x = xForIndex(i)
-            b.oiDeltaPercent?.takeIf { it.isFinite() }?.let { oi ->
-                val y = yForOi(oi)
-                val rectTop = min(zeroY, y)
-                val rectH = max(1f, abs(y - zeroY))
-                drawRect(
-                    color = if (oi >= 0.0) StudioChartColors.Bull.copy(alpha = 0.55f) else StudioChartColors.Bear.copy(alpha = 0.55f),
-                    topLeft = Offset(x - bodyW / 2f, rectTop),
-                    size = Size(bodyW, rectH)
-                )
+            if (showOiDelta) {
+                b.oiDeltaPercent?.takeIf { it.isFinite() }?.let { oi ->
+                    val y = yForOi(oi)
+                    val rectTop = min(zeroY, y)
+                    val rectH = max(1f, abs(y - zeroY))
+                    drawRect(
+                        color = if (oi >= 0.0) StudioChartColors.Bull.copy(alpha = 0.55f) else StudioChartColors.Bear.copy(alpha = 0.55f),
+                        topLeft = Offset(x - bodyW / 2f, rectTop),
+                        size = Size(bodyW, rectH)
+                    )
+                }
             }
-            val oi20 = b.oiDelta20Pct
-            if (oi20 != null && oi20.isFinite()) {
-                val pt = Offset(x, yForOi(oi20))
-                if (!oi20Started) { oi20Path.moveTo(pt.x, pt.y); oi20Started = true } else oi20Path.lineTo(pt.x, pt.y)
-            } else oi20Started = false
-
-            val fPt = Offset(x, yForFlow(b.ofDeltaPct))
-            if (!flowStarted) { flowPath.moveTo(fPt.x, fPt.y); flowStarted = true } else flowPath.lineTo(fPt.x, fPt.y)
-
-            val eff = b.ofEffortRatio
-            if (eff != null && eff.isFinite()) {
-                val ePt = Offset(x, yForEffort(eff))
-                if (!effortStarted) { effortPath.moveTo(ePt.x, ePt.y); effortStarted = true } else effortPath.lineTo(ePt.x, ePt.y)
-            } else effortStarted = false
+            if (showOi20) {
+                val oi20 = b.oiDelta20Pct
+                if (oi20 != null && oi20.isFinite()) {
+                    val pt = Offset(x, yForOi(oi20))
+                    if (!oi20Started) { oi20Path.moveTo(pt.x, pt.y); oi20Started = true } else oi20Path.lineTo(pt.x, pt.y)
+                } else oi20Started = false
+            }
+            if (showOfDelta) {
+                val fPt = Offset(x, yForFlow(b.ofDeltaPct))
+                if (!flowStarted) { flowPath.moveTo(fPt.x, fPt.y); flowStarted = true } else flowPath.lineTo(fPt.x, fPt.y)
+            }
+            if (showEffort) {
+                val eff = b.ofEffortRatio
+                if (eff != null && eff.isFinite()) {
+                    val ePt = Offset(x, yForEffort(eff))
+                    if (!effortStarted) { effortPath.moveTo(ePt.x, ePt.y); effortStarted = true } else effortPath.lineTo(ePt.x, ePt.y)
+                } else effortStarted = false
+            }
         }
-        drawPath(oi20Path, StudioChartColors.Sky, style = Stroke(width = 1.6f))
-        drawPath(flowPath, StudioChartColors.Gold, style = Stroke(width = 1.5f))
-        drawPath(effortPath, StudioChartColors.Purple.copy(alpha = 0.8f), style = Stroke(width = 1.1f))
+        if (showOi20) drawPath(oi20Path, StudioChartColors.Sky, style = Stroke(width = 1.6f))
+        if (showOfDelta) drawPath(flowPath, StudioChartColors.Gold, style = Stroke(width = 1.5f))
+        if (showEffort) drawPath(effortPath, StudioChartColors.Purple.copy(alpha = 0.8f), style = Stroke(width = 1.1f))
     }
 
+    onHeaderRectUpdated(drawPaneTitle(legend, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+    if (chY != null) {
+        drawSubPaneCrosshairLine(chY, top, height, plotW, crosshairStrokePx, crosshairEffect)
+    }
     if (livePill != null) {
         drawPreparedSubPanePill(livePill, rightAxis)
+    }
+    if (crosshairPill != null) {
+        drawPreparedSubPanePill(crosshairPill, rightAxis)
     }
 }
 
 private fun DrawScope.drawTsiPane(
+    paneId: CrosshairPane,
     points: List<TsiPoint>,
+    settings: IndicatorSettings,
+    showLivePill: Boolean,
     oiStatus: OiAvailabilityStatus,
+    activeIdx: Int,
+    activeOpenTimeMs: Long?,
     start: Int,
     end: Int,
     top: Float,
@@ -1612,34 +3259,98 @@ private fun DrawScope.drawTsiPane(
     plotW: Float,
     xForIndex: (Int) -> Float,
     textMeasurer: TextMeasurer,
-    rightAxis: RightAxisStyle
+    rightAxis: RightAxisStyle,
+    crosshairValue: Double?,
+    crosshairStrokePx: Float,
+    crosshairEffect: PathEffect,
+    pillStyle: TextStyle,
+    onMetricsUpdated: (PaneScaleMetrics) -> Unit,
+    onHeaderRectUpdated: (Rect) -> Unit
 ) {
-    val label = "TSI · ${oiStatus.label}"
-    drawPaneTitle(label, top, height, plotW, textMeasurer, rightAxis.axisStyle)
-    if (points.isEmpty()) return
-
+    val activePt = resolveAlignedItem(points, activeIdx, activeOpenTimeMs) { it.openTimeMs }
+    val label = if (!settings.tsiEnabled) {
+        "TSI (Disabled)"
+    } else if (activePt != null) {
+        val statusToken = activePt.statusText.split(" ").firstOrNull().orEmpty()
+        "TSI ${String.format(Locale.US, "%.1f", activePt.tsi)} ($statusToken) · VScale ${String.format(Locale.US, "%.2fx", activePt.volScaleFactor)} · ${oiStatus.label}"
+    } else {
+        "TSI · ${oiStatus.label}"
+    }
+    if (!settings.tsiEnabled || points.isEmpty()) {
+        onHeaderRectUpdated(drawPaneTitle(label, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+        onMetricsUpdated(PaneScaleMetrics(pane = paneId, paneTop = top, paneH = height, minVal = 0.0, maxVal = 0.0))
+        return
+    }
     val pTop = top + 14f
     val pH = (height - 18f).coerceAtLeast(20f)
+    val paneMetrics = PaneScaleMetrics(
+        pane = paneId,
+        paneTop = top,
+        paneH = height,
+        plotTop = pTop,
+        plotH = pH,
+        minVal = 0.0,
+        maxVal = 100.0,
+        tickStep = 20.0
+    )
+    onMetricsUpdated(paneMetrics)
+
     fun yForTsi(v: Double): Float = pTop + (((100.0 - v.coerceIn(0.0, 100.0)) / 100.0) * pH).toFloat()
 
-    val livePill = points.lastOrNull()?.takeIf { it.tsi.isFinite() }?.let { latest ->
-        prepareSubPanePill(
-            text = String.format(Locale.US, "%.1f%%", latest.tsi),
-            desiredCenterY = yForTsi(latest.tsi),
-            paneTop = top,
-            paneH = height,
-            bgColor = tsiTierColor(latest.tsi),
-            rightAxis = rightAxis,
-            textMeasurer = textMeasurer
-        )
+    val strongCol = hexColor(settings.tsiStrongColorHex, 0xFF00E676L)
+    val modCol = hexColor(settings.tsiModColorHex, 0xFFB2FF59L)
+    val neutCol = hexColor(settings.tsiNeutColorHex, 0xFFFFEB3BL)
+    val deadCol = hexColor(settings.tsiDeadColorHex, 0xFFFF5252L)
+
+    fun tierColor(tsi: Double): Color = when {
+        tsi >= 80.0 -> strongCol
+        tsi >= 60.0 -> modCol
+        tsi >= 40.0 -> neutCol
+        else -> deadCol
     }
 
-    // Fixed 80 / 60 / 40 / 20 / 0 right-axis scale (clamped inside pane bounds)
+    val livePill = if (showLivePill) {
+        points.lastOrNull()?.takeIf { it.tsi.isFinite() }?.let { latest ->
+            prepareSubPanePill(
+                text = String.format(Locale.US, "%.1f%%", latest.tsi),
+                desiredCenterY = yForTsi(latest.tsi),
+                paneTop = top,
+                paneH = height,
+                bgColor = tierColor(latest.tsi),
+                rightAxis = rightAxis,
+                textMeasurer = textMeasurer
+            )
+        }
+    } else null
+
+    val chY = crosshairValue?.let { ChartCrosshairMath.yForSubPaneValue(it, paneMetrics) }
+    val crosshairPill = if (crosshairValue != null && chY != null) {
+        prepareSubPaneCrosshairPill(
+            text = ChartCrosshairMath.formatSubPaneValue(crosshairValue, SubPaneValueFormat.INDEX_0_100, 20.0),
+            desiredCenterY = chY,
+            paneTop = top,
+            paneH = height,
+            pillStyle = pillStyle,
+            textMeasurer = textMeasurer
+        )
+    } else null
+
+    // Fixed 80 / 60 / 40 / 20 / 0 right-axis scale (threshold dashed guides toggled by tsiShowThresholds)
     var lastLabelBottom = Float.NEGATIVE_INFINITY
     for (lvl in listOf(80.0, 60.0, 40.0, 20.0, 0.0)) {
         val y = yForTsi(lvl)
-        val gridCol = if (lvl == 40.0) StudioChartColors.GridRef else StudioChartColors.Grid
-        drawLine(gridCol, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
+        val isThreshold = lvl == 80.0 || lvl == 60.0 || lvl == 40.0
+        if (settings.tsiShowThresholds) {
+            val gridCol = when (lvl) {
+                80.0 -> strongCol.copy(alpha = 0.35f)
+                60.0 -> modCol.copy(alpha = 0.30f)
+                40.0 -> neutCol.copy(alpha = 0.40f)
+                else -> StudioChartColors.Grid
+            }
+            drawLine(gridCol, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
+        } else if (!isThreshold) {
+            drawLine(StudioChartColors.Grid, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f)
+        }
         val res = textMeasurer.measure("${lvl.toInt()}%", rightAxis.axisStyle, maxLines = 1, softWrap = false)
         val labelTop = ChartCrosshairMath.clampAxisItemTop(
             desiredTop = y - res.size.height / 2f,
@@ -1648,9 +3359,7 @@ private fun DrawScope.drawTsiPane(
             itemHeight = res.size.height.toFloat(),
             marginPx = 2f
         )
-        val occluded = livePill != null && ChartCrosshairMath.overlapsVerticalRange(
-            labelTop, labelTop + res.size.height, livePill.top, livePill.bottom, padPx = 1f
-        )
+        val occluded = isSubPaneTickOccluded(labelTop, labelTop + res.size.height, livePill, crosshairPill)
         if (!occluded && labelTop >= lastLabelBottom + 1f) {
             drawText(res, topLeft = Offset(rightAxis.axisLabelX, labelTop))
             lastLabelBottom = labelTop + res.size.height
@@ -1664,27 +3373,30 @@ private fun DrawScope.drawTsiPane(
         while (i < safeEnd) {
             val a = points[i]
             val b = points[i + 1]
-            val col = tsiTierColor(b.tsi)
-            drawLine(col, Offset(xForIndex(i), yForTsi(a.tsi)), Offset(xForIndex(i + 1), yForTsi(b.tsi)), strokeWidth = 2.2f)
+            drawLine(tierColor(b.tsi), Offset(xForIndex(i), yForTsi(a.tsi)), Offset(xForIndex(i + 1), yForTsi(b.tsi)), strokeWidth = 2.2f)
             i++
         }
     }
 
+    onHeaderRectUpdated(drawPaneTitle(label, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+    if (chY != null) {
+        drawSubPaneCrosshairLine(chY, top, height, plotW, crosshairStrokePx, crosshairEffect)
+    }
     if (livePill != null) {
         drawPreparedSubPanePill(livePill, rightAxis)
     }
-}
-
-private fun tsiTierColor(tsi: Double): Color = when {
-    tsi >= 80.0 -> StudioChartColors.GreenBright
-    tsi >= 60.0 -> StudioChartColors.Lime
-    tsi >= 40.0 -> StudioChartColors.Yellow
-    else -> StudioChartColors.Bear
+    if (crosshairPill != null) {
+        drawPreparedSubPanePill(crosshairPill, rightAxis)
+    }
 }
 
 private fun DrawScope.drawRitPane(
+    paneId: CrosshairPane,
     points: List<RawIntensityPoint>,
     settings: IndicatorSettings,
+    showLivePill: Boolean,
+    activeIdx: Int,
+    activeOpenTimeMs: Long?,
     start: Int,
     end: Int,
     top: Float,
@@ -1692,36 +3404,99 @@ private fun DrawScope.drawRitPane(
     plotW: Float,
     xForIndex: (Int) -> Float,
     textMeasurer: TextMeasurer,
-    rightAxis: RightAxisStyle
+    rightAxis: RightAxisStyle,
+    crosshairValue: Double?,
+    crosshairStrokePx: Float,
+    crosshairEffect: PathEffect,
+    pillStyle: TextStyle,
+    onMetricsUpdated: (PaneScaleMetrics) -> Unit,
+    onHeaderRectUpdated: (Rect) -> Unit
 ) {
-    drawPaneTitle("RIT (VALT Style)", top, height, plotW, textMeasurer, rightAxis.axisStyle)
-    if (points.isEmpty()) return
+    val activePt = resolveAlignedItem(points, activeIdx, activeOpenTimeMs) { it.openTimeMs }
+    val legend = if (!settings.rawEnabled) {
+        "RIT (Disabled)"
+    } else if (activePt != null) {
+        val smaTxt = activePt.yardstickSma?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.2f%%", it) } ?: "—"
+        val flag = when {
+            activePt.isSpike -> " SPIKE"
+            activePt.isDrop -> " DROP"
+            else -> ""
+        }
+        "RIT ${String.format(Locale.US, "%.2f%%", activePt.rawMovePct)} · SMA $smaTxt$flag"
+    } else {
+        "RIT (VALT Style)"
+    }
+    if (!settings.rawEnabled || points.isEmpty()) {
+        onHeaderRectUpdated(drawPaneTitle(legend, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+        onMetricsUpdated(PaneScaleMetrics(pane = paneId, paneTop = top, paneH = height, minVal = 0.0, maxVal = 0.0))
+        return
+    }
 
     val safeStart = max(0, start)
     val safeEnd = min(end, points.lastIndex)
-    var maxV = max(settings.rawHighTargetPct, 2.0) * 1.15
-    for (i in safeStart..safeEnd) {
-        if (points[i].rawMovePct > maxV) maxV = points[i].rawMovePct * 1.1
+    var peakV = 0.5
+    if (settings.rawShowThresholds) {
+        if (settings.rawHighTargetPct.isFinite() && settings.rawHighTargetPct > peakV) peakV = settings.rawHighTargetPct
+        if (settings.rawMinFloorPct.isFinite() && settings.rawMinFloorPct > peakV) peakV = settings.rawMinFloorPct
     }
+    for (i in safeStart..safeEnd) {
+        val pt = points[i]
+        if (pt.rawMovePct.isFinite() && pt.rawMovePct > peakV) peakV = pt.rawMovePct
+        if (settings.rawShowMaLine) {
+            pt.yardstickSma?.takeIf { it.isFinite() }?.let { if (it > peakV) peakV = it }
+        }
+    }
+    val maxV = peakV * 1.15
     val pTop = top + 14f
     val pH = (height - 18f).coerceAtLeast(20f)
     fun yForRit(v: Double): Float = pTop + (((maxV - v.coerceIn(0.0, maxV)) / maxV) * pH).toFloat()
 
-    val livePill = points.lastOrNull()?.takeIf { it.rawMovePct.isFinite() }?.let { latest ->
-        val col = if (latest.isRising) StudioChartColors.GreenBright else StudioChartColors.Bear
-        prepareSubPanePill(
-            text = String.format(Locale.US, "%.2f%%", latest.rawMovePct),
-            desiredCenterY = yForRit(latest.rawMovePct),
-            paneTop = top,
-            paneH = height,
-            bgColor = col,
-            rightAxis = rightAxis,
-            textMeasurer = textMeasurer
-        )
-    }
+    val riseCol = hexColor(settings.rawRiseColorHex, 0xFF00E676L)
+    val fallCol = hexColor(settings.rawFallColorHex, 0xFFFF5252L)
+    val maCol = hexColor(settings.rawMaColorHex, 0xFFFF9800L)
 
     // Clean integer / half-step ticks (e.g. 0.0%, 1.0%, 2.0%, 3.0% or 0.5% steps)
     val ticks = ChartCrosshairMath.computeNiceTicks(0.0, maxV, targetCount = 5)
+    val ritStep = if (ticks.size >= 2) abs(ticks[1] - ticks[0]) else maxV
+    val paneMetrics = PaneScaleMetrics(
+        pane = paneId,
+        paneTop = top,
+        paneH = height,
+        plotTop = pTop,
+        plotH = pH,
+        minVal = 0.0,
+        maxVal = maxV,
+        tickStep = ritStep
+    )
+    onMetricsUpdated(paneMetrics)
+
+    val livePill = if (showLivePill) {
+        points.lastOrNull()?.takeIf { it.rawMovePct.isFinite() }?.let { latest ->
+            val col = if (latest.isRising) riseCol else fallCol
+            prepareSubPanePill(
+                text = String.format(Locale.US, "%.2f%%", latest.rawMovePct),
+                desiredCenterY = yForRit(latest.rawMovePct),
+                paneTop = top,
+                paneH = height,
+                bgColor = col,
+                rightAxis = rightAxis,
+                textMeasurer = textMeasurer
+            )
+        }
+    } else null
+
+    val chY = crosshairValue?.let { ChartCrosshairMath.yForSubPaneValue(it, paneMetrics) }
+    val crosshairPill = if (crosshairValue != null && chY != null) {
+        prepareSubPaneCrosshairPill(
+            text = ChartCrosshairMath.formatSubPaneValue(crosshairValue, SubPaneValueFormat.PERCENT, ritStep),
+            desiredCenterY = chY,
+            paneTop = top,
+            paneH = height,
+            pillStyle = pillStyle,
+            textMeasurer = textMeasurer
+        )
+    } else null
+
     var lastLabelBottom = Float.NEGATIVE_INFINITY
     for (tick in ticks.asReversed()) {
         val y = yForRit(tick)
@@ -1734,19 +3509,19 @@ private fun DrawScope.drawRitPane(
             itemHeight = res.size.height.toFloat(),
             marginPx = 2f
         )
-        val occluded = livePill != null && ChartCrosshairMath.overlapsVerticalRange(
-            labelTop, labelTop + res.size.height, livePill.top, livePill.bottom, padPx = 1f
-        )
+        val occluded = isSubPaneTickOccluded(labelTop, labelTop + res.size.height, livePill, crosshairPill)
         if (!occluded && labelTop >= lastLabelBottom + 1f) {
             drawText(res, topLeft = Offset(rightAxis.axisLabelX, labelTop))
             lastLabelBottom = labelTop + res.size.height
         }
     }
 
-    val floorY = yForRit(settings.rawMinFloorPct)
-    val highY = yForRit(settings.rawHighTargetPct)
-    drawLine(StudioChartColors.Gold.copy(alpha = 0.55f), Offset(0f, floorY), Offset(plotW, floorY), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
-    drawLine(StudioChartColors.GreenBright.copy(alpha = 0.45f), Offset(0f, highY), Offset(plotW, highY), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 3f)))
+    if (settings.rawShowThresholds) {
+        val floorY = yForRit(settings.rawMinFloorPct)
+        val highY = yForRit(settings.rawHighTargetPct)
+        drawLine(StudioChartColors.Gold.copy(alpha = 0.55f), Offset(0f, floorY), Offset(plotW, floorY), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
+        drawLine(riseCol.copy(alpha = 0.45f), Offset(0f, highY), Offset(plotW, highY), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 3f)))
+    }
 
     clipRect(left = 0f, top = top, right = plotW, bottom = top + height) {
         val smaPath = Path()
@@ -1754,32 +3529,48 @@ private fun DrawScope.drawRitPane(
         for (i in safeStart..safeEnd) {
             val b = points[i]
             val x = xForIndex(i)
-            val col = if (b.isRising) StudioChartColors.GreenBright else StudioChartColors.Bear
+            val col = if (b.isRising) riseCol else fallCol
             drawLine(col.copy(alpha = 0.8f), Offset(x, yForRit(0.0) - 2f), Offset(x, yForRit(b.rawMovePct)), strokeWidth = 2.4f)
-            if (b.isSpike) drawCircle(StudioChartColors.GreenBright, radius = 3.2f, center = Offset(x, yForRit(b.rawMovePct)))
-            else if (b.isDrop) drawCircle(StudioChartColors.Bear, radius = 2.8f, center = Offset(x, yForRit(b.rawMovePct)))
+            if (b.isSpike) drawCircle(riseCol, radius = 3.2f, center = Offset(x, yForRit(b.rawMovePct)))
+            else if (b.isDrop) drawCircle(fallCol, radius = 2.8f, center = Offset(x, yForRit(b.rawMovePct)))
 
-            val sma = b.yardstickSma
-            if (sma != null && sma.isFinite()) {
-                val pt = Offset(x, yForRit(sma))
-                if (!started) { smaPath.moveTo(pt.x, pt.y); started = true } else smaPath.lineTo(pt.x, pt.y)
-            } else started = false
+            if (settings.rawShowMaLine) {
+                val sma = b.yardstickSma
+                if (sma != null && sma.isFinite()) {
+                    val pt = Offset(x, yForRit(sma))
+                    if (!started) { smaPath.moveTo(pt.x, pt.y); started = true } else smaPath.lineTo(pt.x, pt.y)
+                } else started = false
+            }
         }
-        drawPath(smaPath, StudioChartColors.Orange, style = Stroke(width = 1.6f))
+        if (settings.rawShowMaLine) {
+            drawPath(smaPath, maCol, style = Stroke(width = 1.6f))
+        }
     }
 
+    onHeaderRectUpdated(drawPaneTitle(legend, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+    if (chY != null) {
+        drawSubPaneCrosshairLine(chY, top, height, plotW, crosshairStrokePx, crosshairEffect)
+    }
     if (livePill != null) {
         drawPreparedSubPanePill(livePill, rightAxis)
+    }
+    if (crosshairPill != null) {
+        drawPreparedSubPanePill(crosshairPill, rightAxis)
     }
 }
 
 private fun DrawScope.drawMetricLinePane(
+    paneId: CrosshairPane,
     title: String,
     bars: List<AlignedPaneBar>,
     valueSelector: (AlignedPaneBar) -> Double?,
     refLine: Double?,
     lineColor: Color,
     unitSuffix: String,
+    crosshairFormat: SubPaneValueFormat,
+    showLivePill: Boolean,
+    activeIdx: Int,
+    activeOpenTimeMs: Long?,
     start: Int,
     end: Int,
     top: Float,
@@ -1788,12 +3579,22 @@ private fun DrawScope.drawMetricLinePane(
     xForIndex: (Int) -> Float,
     textMeasurer: TextMeasurer,
     rightAxis: RightAxisStyle,
+    crosshairValue: Double?,
+    crosshairStrokePx: Float,
+    crosshairEffect: PathEffect,
+    pillStyle: TextStyle,
+    onMetricsUpdated: (PaneScaleMetrics) -> Unit,
+    onHeaderRectUpdated: (Rect) -> Unit,
     fixedMin: Double? = null,
     fixedMax: Double? = null,
-    colorSelector: ((Double) -> Color)? = null
+    colorSelector: ((Double) -> Color)? = null,
+    legendSuffixSelector: ((AlignedPaneBar) -> String)? = null
 ) {
-    drawPaneTitle(title, top, height, plotW, textMeasurer, rightAxis.axisStyle)
-    if (bars.isEmpty()) return
+    if (bars.isEmpty()) {
+        onHeaderRectUpdated(drawPaneTitle(title, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+        onMetricsUpdated(PaneScaleMetrics(pane = paneId, paneTop = top, paneH = height, minVal = 0.0, maxVal = 0.0))
+        return
+    }
 
     val safeStart = max(0, start)
     val safeEnd = min(end, bars.lastIndex)
@@ -1827,21 +3628,54 @@ private fun DrawScope.drawMetricLinePane(
     // 3-4 nice ticks via computeNiceTicks (clamped strictly inside pane bounds)
     val ticks = ChartCrosshairMath.computeNiceTicks(minV, maxV, targetCount = 4)
     val tickStep = if (ticks.size >= 2) abs(ticks[1] - ticks[0]) else (maxV - minV)
+    val paneMetrics = PaneScaleMetrics(
+        pane = paneId,
+        paneTop = top,
+        paneH = height,
+        plotTop = pTop,
+        plotH = pH,
+        minVal = minV,
+        maxVal = maxV,
+        tickStep = tickStep
+    )
+    onMetricsUpdated(paneMetrics)
+
+    val activeBar = resolveAlignedItem(bars, activeIdx, activeOpenTimeMs) { it.openTimeMs }
+    val activeVal = activeBar?.let(valueSelector)?.takeIf { it.isFinite() }
+    val activeValTxt = activeVal?.let {
+        ChartCrosshairMath.formatSubPaneValue(it, crosshairFormat, tickStep)
+    } ?: "—"
+    val extraSuffix = activeBar?.let { legendSuffixSelector?.invoke(it) }.orEmpty()
+    val paneLegend = "$title $activeValTxt$extraSuffix"
 
     val liveVal = bars.lastOrNull()?.let(valueSelector)?.takeIf { it.isFinite() }
         ?: (safeEnd downTo safeStart).asSequence()
             .firstNotNullOfOrNull { valueSelector(bars[it])?.takeIf { v -> v.isFinite() } }
-    val livePill = liveVal?.let { v ->
-        prepareSubPanePill(
-            text = ChartCrosshairMath.formatMetricAxisValue(v, tickStep, unitSuffix, isLivePill = true),
-            desiredCenterY = yForV(v),
+    val livePill = if (showLivePill) {
+        liveVal?.let { v ->
+            prepareSubPanePill(
+                text = ChartCrosshairMath.formatMetricAxisValue(v, tickStep, unitSuffix, isLivePill = true),
+                desiredCenterY = yForV(v),
+                paneTop = top,
+                paneH = height,
+                bgColor = colorSelector?.invoke(v) ?: lineColor,
+                rightAxis = rightAxis,
+                textMeasurer = textMeasurer
+            )
+        }
+    } else null
+
+    val chY = crosshairValue?.let { ChartCrosshairMath.yForSubPaneValue(it, paneMetrics) }
+    val crosshairPill = if (crosshairValue != null && chY != null) {
+        prepareSubPaneCrosshairPill(
+            text = ChartCrosshairMath.formatSubPaneValue(crosshairValue, crosshairFormat, tickStep),
+            desiredCenterY = chY,
             paneTop = top,
             paneH = height,
-            bgColor = colorSelector?.invoke(v) ?: lineColor,
-            rightAxis = rightAxis,
+            pillStyle = pillStyle,
             textMeasurer = textMeasurer
         )
-    }
+    } else null
 
     var lastLabelBottom = Float.NEGATIVE_INFINITY
     for (tick in ticks.asReversed()) {
@@ -1856,9 +3690,7 @@ private fun DrawScope.drawMetricLinePane(
             itemHeight = res.size.height.toFloat(),
             marginPx = 2f
         )
-        val occluded = livePill != null && ChartCrosshairMath.overlapsVerticalRange(
-            labelTop, labelTop + res.size.height, livePill.top, livePill.bottom, padPx = 1f
-        )
+        val occluded = isSubPaneTickOccluded(labelTop, labelTop + res.size.height, livePill, crosshairPill)
         if (!occluded && labelTop >= lastLabelBottom + 1f) {
             drawText(res, topLeft = Offset(rightAxis.axisLabelX, labelTop))
             lastLabelBottom = labelTop + res.size.height
@@ -1885,8 +3717,15 @@ private fun DrawScope.drawMetricLinePane(
         }
     }
 
+    onHeaderRectUpdated(drawPaneTitle(paneLegend, top, height, plotW, textMeasurer, rightAxis.axisStyle, showSettingsIcon = true))
+    if (chY != null) {
+        drawSubPaneCrosshairLine(chY, top, height, plotW, crosshairStrokePx, crosshairEffect)
+    }
     if (livePill != null) {
         drawPreparedSubPanePill(livePill, rightAxis)
+    }
+    if (crosshairPill != null) {
+        drawPreparedSubPanePill(crosshairPill, rightAxis)
     }
 }
 

@@ -10,25 +10,33 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -46,19 +54,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.siam.perpradartradingstudio.data.harvest.HarvestZipExporter
+import com.siam.perpradartradingstudio.data.model.IndicatorSettingsTab
 import com.siam.perpradartradingstudio.data.model.OrderSide
 import com.siam.perpradartradingstudio.data.model.Pane2Mode
 import com.siam.perpradartradingstudio.data.model.Pane3Mode
 import com.siam.perpradartradingstudio.data.model.RegimeShadeMode
 import com.siam.perpradartradingstudio.data.model.Timeframe
 import com.siam.perpradartradingstudio.data.model.WsConnectionState
+import com.siam.perpradartradingstudio.data.model.parseColorHexToArgb
 import com.siam.perpradartradingstudio.ui.chart.ChartCrosshairMath
 import com.siam.perpradartradingstudio.ui.chart.HorizontalPriceLine
 import com.siam.perpradartradingstudio.ui.chart.TradeChartMarker
@@ -84,11 +98,13 @@ import com.siam.perpradartradingstudio.ui.theme.GreenPositive
 import com.siam.perpradartradingstudio.ui.theme.LightText
 import com.siam.perpradartradingstudio.ui.theme.MutedText
 import com.siam.perpradartradingstudio.ui.theme.RavvBrightGreen
+import com.siam.perpradartradingstudio.ui.theme.SkyExit
 import com.siam.perpradartradingstudio.ui.theme.TabularStyle
 import com.siam.perpradartradingstudio.ui.viewmodel.StudioUiState
 import com.siam.perpradartradingstudio.ui.viewmodel.TradingStudioViewModel
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun TradingStudioScreen(
@@ -101,7 +117,13 @@ fun TradingStudioScreen(
     var showSymbolPicker by remember { mutableStateOf(false) }
     var showJournalSheet by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var settingsInitialTab by remember { mutableStateOf(IndicatorSettingsTab.RAVV) }
     var compactTab by remember { mutableIntStateOf(0) } // 0=Chart, 1=Execute (compact/phone portrait)
+
+    fun openSettingsTab(tab: IndicatorSettingsTab) {
+        settingsInitialTab = tab
+        showSettingsDialog = true
+    }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage ?: return@LaunchedEffect
@@ -130,8 +152,12 @@ fun TradingStudioScreen(
                 cadenceMs = state.conflationCadenceMs,
                 showRavv = state.showRavv,
                 regimeShadeMode = state.regimeShadeMode,
+                showPane2 = state.showPane2,
+                showPane3 = state.showPane3,
                 pane2Mode = state.pane2Mode,
                 pane3Mode = state.pane3Mode,
+                crosshairLockEnabled = state.crosshairLockEnabled,
+                crosshairMagnetEnabled = state.crosshairMagnetEnabled,
                 tradeCount = state.harvestStatus.recordedTradesCount,
                 baselineCount = state.harvestStatus.baselineBarCount,
                 onOpenSymbolPicker = { showSymbolPicker = true },
@@ -140,6 +166,8 @@ fun TradingStudioScreen(
                 onSelectRegimeShade = { viewModel.setRegimeShadeMode(it) },
                 onSelectPane2 = { viewModel.setPane2Mode(it) },
                 onSelectPane3 = { viewModel.setPane3Mode(it) },
+                onToggleCrosshairLock = { viewModel.toggleCrosshairLock() },
+                onToggleCrosshairMagnet = { viewModel.toggleCrosshairMagnet() },
                 onOpenSettings = { showSettingsDialog = true },
                 onOpenJournal = { showJournalSheet = true }
             )
@@ -153,6 +181,7 @@ fun TradingStudioScreen(
                         ChartArea(
                             state = state,
                             viewModel = viewModel,
+                            onOpenSettingsTab = ::openSettingsTab,
                             modifier = Modifier.weight(0.73f).fillMaxHeight()
                         )
                         Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(ElevatedBorder))
@@ -202,7 +231,12 @@ fun TradingStudioScreen(
                             }
                         }
                         if (compactTab == 0) {
-                            ChartArea(state = state, viewModel = viewModel, modifier = Modifier.weight(1f).fillMaxWidth())
+                            ChartArea(
+                                state = state,
+                                viewModel = viewModel,
+                                onOpenSettingsTab = ::openSettingsTab,
+                                modifier = Modifier.weight(1f).fillMaxWidth()
+                            )
                         } else {
                             ExecutionPanel(
                                 symbol = state.activeSymbol,
@@ -242,19 +276,14 @@ fun TradingStudioScreen(
 
     if (showSettingsDialog) {
         IndicatorSettingsDialog(
-            settings = state.indicatorSettings,
-            showRavvBarColors = state.showRavvBarColors,
-            showIndicatorAxisPills = state.showIndicatorAxisPills,
-            includeBtcContext = state.includeBtcContext,
-            conflationCadenceMs = state.conflationCadenceMs,
-            onApply = { updatedSettings, cadenceMs ->
-                viewModel.setConflationCadenceMs(cadenceMs)
-                viewModel.updateIndicatorSettings(updatedSettings)
-            },
-            onToggleRavvBarColors = { viewModel.toggleRavvBarColors() },
-            onToggleIndicatorAxisPills = { viewModel.toggleIndicatorAxisPills() },
-            onToggleBtcContext = { viewModel.toggleBtcContext() },
-            onDismiss = { showSettingsDialog = false }
+            initialTab = settingsInitialTab,
+            indicatorSettings = state.indicatorSettings,
+            chartPaneSettings = state.chartPaneSettings,
+            onIndicatorSettingsChange = { viewModel.updateIndicatorSettings(it) },
+            onChartPaneSettingsChange = { viewModel.updateChartPaneSettings(it) },
+            onResetTab = { viewModel.resetSettingsTab(it) },
+            onDismiss = { showSettingsDialog = false },
+            onActiveTabChanged = { settingsInitialTab = it }
         )
     }
 
@@ -277,9 +306,12 @@ fun TradingStudioScreen(
 private fun ChartArea(
     state: StudioUiState,
     viewModel: TradingStudioViewModel,
+    onOpenSettingsTab: (IndicatorSettingsTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var isScrolledAway by remember { mutableStateOf(false) }
+    var hasPendingMeasure by remember { mutableStateOf(false) }
+    var quickOrderMenu by remember { mutableStateOf<Pair<Double, Offset>?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     // 1s clock tick driving the live candle countdown pill
@@ -287,6 +319,16 @@ private fun ChartArea(
         while (true) {
             delay(1_000L)
             nowMs = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(state.activeSymbol, state.activeTimeframe) {
+        quickOrderMenu = null
+    }
+
+    LaunchedEffect(state.crosshairOpenTimeMs) {
+        if (state.crosshairOpenTimeMs == null) {
+            quickOrderMenu = null
         }
     }
 
@@ -304,54 +346,74 @@ private fun ChartArea(
     val remainingMs = trailingCloseMs?.let { it - nowMs } ?: 0L
     val countdownText = if (remainingMs > 0L) formatCandleCountdown(remainingMs) else null
 
+    val effectiveLivePrice = state.markPrice?.takeIf { it > 0.0 }
+        ?: state.livePrice.takeIf { it > 0.0 }
+        ?: candles.lastOrNull()?.close?.takeIf { it > 0.0 }
+
     val activePos = state.activePositionForSymbol
-    val priceLines = remember(activePos) {
-        if (activePos == null) emptyList()
-        else buildList {
-            add(
-                HorizontalPriceLine(
-                    id = "ENTRY",
-                    label = "ENTRY ${activePos.side.label} ${activePos.leverage}x",
-                    price = activePos.entryPrice,
-                    color = AccentBlue,
-                    dashed = false,
-                    draggable = false
-                )
-            )
-            activePos.stopLossPrice?.let { sl ->
+    val symbolPendingOrders = remember(state.account.pendingOrders, state.activeSymbol) {
+        state.account.pendingOrders.filter { it.symbol == state.activeSymbol }
+    }
+    val priceLines = remember(activePos, symbolPendingOrders) {
+        buildList {
+            if (activePos != null) {
                 add(
                     HorizontalPriceLine(
-                        id = "SL",
-                        label = "SL",
-                        price = sl,
-                        color = CoralNegative,
+                        id = "ENTRY",
+                        label = "ENTRY ${activePos.side.label} ${activePos.leverage}x",
+                        price = activePos.entryPrice,
+                        color = AccentBlue,
+                        dashed = false,
+                        draggable = false
+                    )
+                )
+                activePos.stopLossPrice?.let { sl ->
+                    add(
+                        HorizontalPriceLine(
+                            id = "SL",
+                            label = "SL",
+                            price = sl,
+                            color = CoralNegative,
+                            dashed = true,
+                            draggable = true
+                        )
+                    )
+                }
+                activePos.takeProfitPrice?.let { tp ->
+                    add(
+                        HorizontalPriceLine(
+                            id = "TP",
+                            label = "TP",
+                            price = tp,
+                            color = GreenPositive,
+                            dashed = true,
+                            draggable = true
+                        )
+                    )
+                }
+                add(
+                    HorizontalPriceLine(
+                        id = "LIQ",
+                        label = "LIQ",
+                        price = activePos.liquidationPrice,
+                        color = AmberWarning,
                         dashed = true,
-                        draggable = true
+                        draggable = false
                     )
                 )
             }
-            activePos.takeProfitPrice?.let { tp ->
+            for (ord in symbolPendingOrders) {
                 add(
                     HorizontalPriceLine(
-                        id = "TP",
-                        label = "TP",
-                        price = tp,
-                        color = GreenPositive,
+                        id = "LIM_${ord.id}",
+                        label = "LIM ${ord.side.label.take(1)}",
+                        price = ord.limitPrice,
+                        color = if (ord.side == OrderSide.LONG) GreenPositive.copy(alpha = 0.85f) else CoralNegative.copy(alpha = 0.85f),
                         dashed = true,
-                        draggable = true
+                        draggable = false
                     )
                 )
             }
-            add(
-                HorizontalPriceLine(
-                    id = "LIQ",
-                    label = "LIQ",
-                    price = activePos.liquidationPrice,
-                    color = AmberWarning,
-                    dashed = true,
-                    draggable = false
-                )
-            )
         }
     }
 
@@ -388,117 +450,417 @@ private fun ChartArea(
         }
     }
 
-    Box(modifier = modifier.background(AppBackground)) {
-        if (candles.isNotEmpty()) {
-            TradingChartCanvas(
-                candles = candles,
-                bundle = state.chartBundle,
-                pricePrecision = state.priceDecimals,
-                showRavv = state.showRavv,
-                showRavvBarColors = state.showRavvBarColors,
-                showIndicatorAxisPills = state.showIndicatorAxisPills,
-                regimeShadeMode = state.regimeShadeMode,
-                pane2Mode = state.pane2Mode,
-                pane3Mode = state.pane3Mode,
-                indicatorSettings = state.indicatorSettings,
-                oiStatus = state.oiStatus,
-                priceLines = priceLines,
-                tradeMarkers = tradeMarkers,
-                crosshairOpenTimeMs = state.crosshairOpenTimeMs,
-                crosshairPrice = state.crosshairPrice,
-                returnToLatestToken = state.returnToLatestToken,
-                countdownText = countdownText,
-                onCrosshairChanged = { ts, p -> viewModel.updateCrosshair(ts, p) },
-                onPriceLineDragEnd = { id, finalPrice ->
-                    val pos = activePos ?: return@TradingChartCanvas
-                    when (id) {
-                        "SL" -> viewModel.updateSlTp(pos.id, finalPrice, pos.takeProfitPrice)
-                        "TP" -> viewModel.updateSlTp(pos.id, pos.stopLossPrice, finalPrice)
-                    }
-                },
-                onScrolledAwayChanged = { isScrolledAway = it },
-                modifier = Modifier.fillMaxSize()
-            )
+    val showClear = ChartCrosshairMath.shouldShowClearButton(
+        hasSelection = state.measureRange != null,
+        hasPendingRange = hasPendingMeasure,
+        hasCrosshair = state.crosshairOpenTimeMs != null
+    )
 
-            // Compact top-left overlay legend (shows crosshair bar metrics when scrubbed)
-            val chIdx = ChartCrosshairMath.resolveCandleIndex(candles, state.crosshairOpenTimeMs)
-            val displayCandle = chIdx?.let { candles[it] } ?: candles.lastOrNull()
-            val barMetrics = displayCandle?.let { ChartCrosshairMath.computeBarMetrics(it) }
-            val lastRavv = state.chartBundle.ravv.lastOrNull()
-            val adxTxt = lastRavv?.adx?.let { "%.1f".format(Locale.US, it) } ?: "—"
-            val vwapTxt = lastRavv?.adxVwap?.let { formatPriceShort(it, state.priceDecimals) } ?: "—"
-            val chgTxt = barMetrics?.changePct?.let { "%+.2f%%".format(Locale.US, it) } ?: "—"
-            val tbTxt = barMetrics?.takerBuyPct?.let { "TB %.0f%%".format(Locale.US, it) } ?: ""
+    Column(modifier = modifier.background(AppBackground)) {
+        ChartToolbarStrip(
+            crosshairLockEnabled = state.crosshairLockEnabled,
+            crosshairMagnetEnabled = state.crosshairMagnetEnabled,
+            measureModeEnabled = state.measureModeEnabled,
+            showClear = showClear,
+            onToggleCrosshairLock = { viewModel.toggleCrosshairLock() },
+            onToggleMagnet = { viewModel.toggleCrosshairMagnet() },
+            onToggleMeasure = {
+                quickOrderMenu = null
+                viewModel.toggleMeasureMode()
+            },
+            onClear = {
+                quickOrderMenu = null
+                hasPendingMeasure = false
+                viewModel.clearChartAnnotations()
+            }
+        )
+        HorizontalDivider(color = ElevatedBorder, thickness = 0.5.dp)
 
-            Text(
-                text = "P1 ${state.activeSymbol} ${state.activeTimeframe.label} ($chgTxt ${tbTxt.trim()}) · RAVV(${if (state.showRavv) "ON" else "OFF"}) ADX $adxTxt VWAP $vwapTxt",
-                color = LightText.copy(alpha = 0.88f),
-                fontSize = 10.sp,
-                style = TabularStyle,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(DebugPanelBg.copy(alpha = 0.78f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            )
+        Box(modifier = Modifier.weight(1f).fillMaxWidth().background(AppBackground)) {
+            if (candles.isNotEmpty()) {
+                TradingChartCanvas(
+                    candles = candles,
+                    bundle = state.chartBundle,
+                    pricePrecision = state.priceDecimals,
+                    showRavv = state.showRavv,
+                    showRavvBarColors = state.showRavvBarColors,
+                    showIndicatorAxisPills = state.showIndicatorAxisPills,
+                    regimeShadeMode = state.regimeShadeMode,
+                    pane2Mode = state.pane2Mode,
+                    pane3Mode = state.pane3Mode,
+                    indicatorSettings = state.indicatorSettings,
+                    chartPaneSettings = state.chartPaneSettings,
+                    oiStatus = state.oiStatus,
+                    priceLines = priceLines,
+                    tradeMarkers = tradeMarkers,
+                    crosshairOpenTimeMs = state.crosshairOpenTimeMs,
+                    crosshairPrice = state.crosshairPrice,
+                    crosshairPane = state.crosshairPane,
+                    crosshairSubPaneValue = state.crosshairSubPaneValue,
+                    crosshairMagnetEnabled = state.crosshairMagnetEnabled,
+                    crosshairLockEnabled = state.crosshairLockEnabled,
+                    measureModeEnabled = state.measureModeEnabled,
+                    measureRange = state.measureRange,
+                    livePrice = effectiveLivePrice,
+                    returnToLatestToken = state.returnToLatestToken,
+                    clearAnnotationsToken = state.clearAnnotationsToken,
+                    countdownText = countdownText,
+                    onCrosshairChanged = { ts, p, pane, subVal ->
+                        quickOrderMenu = null
+                        viewModel.updateCrosshair(ts, p, pane, subVal)
+                    },
+                    onMeasureRangeChanged = { range -> viewModel.updateMeasureRange(range) },
+                    onPendingMeasureChanged = { pending -> hasPendingMeasure = pending },
+                    onQuickOrderBadgeTapped = { price, anchorPx ->
+                        quickOrderMenu = price to anchorPx
+                    },
+                    onPaneHeaderTapped = { pane ->
+                        onOpenSettingsTab(
+                            TradingStudioViewModel.resolveSettingsTabForPane(
+                                pane = pane,
+                                pane2Mode = state.pane2Mode,
+                                pane3Mode = state.pane3Mode
+                            )
+                        )
+                    },
+                    onPriceLineDragEnd = { id, finalPrice ->
+                        val pos = activePos ?: return@TradingChartCanvas
+                        when (id) {
+                            "SL" -> viewModel.updateSlTp(pos.id, finalPrice, pos.takeProfitPrice)
+                            "TP" -> viewModel.updateSlTp(pos.id, pos.stopLossPrice, finalPrice)
+                        }
+                    },
+                    onScrolledAwayChanged = { isScrolledAway = it },
+                    modifier = Modifier.fillMaxSize()
+                )
 
-            // Floating "Latest →" pill (ported from DMIATRL2 ChartScreen.kt)
-            if (isScrolledAway) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = DebugPanelBg.copy(alpha = 0.92f),
-                    border = BorderStroke(1.dp, CyanAbsorption),
+                // Compact top-left overlay legend (tappable pill -> jumps directly to RAVV Settings tab)
+                val chIdx = ChartCrosshairMath.resolveCandleIndex(candles, state.crosshairOpenTimeMs)
+                val displayCandle = chIdx?.let { candles[it] } ?: candles.lastOrNull()
+                val barMetrics = displayCandle?.let { ChartCrosshairMath.computeBarMetrics(it) }
+                val displayRavv = if (chIdx != null && displayCandle != null) {
+                    ChartCrosshairMath.resolveAlignedItemByTime(
+                        items = state.chartBundle.ravv,
+                        preferredIdx = chIdx,
+                        targetOpenTimeMs = displayCandle.openTimeMs
+                    ) { it.openTimeMs }
+                } else {
+                    state.chartBundle.ravv.lastOrNull()
+                }
+                val adxTxt = displayRavv?.adx?.let { "%.1f".format(Locale.US, it) } ?: "—"
+                val vwapTxt = displayRavv?.adxVwap?.let { formatPriceShort(it, state.priceDecimals) } ?: "—"
+                val chgTxt = barMetrics?.changePct?.let { "%+.2f%%".format(Locale.US, it) } ?: "—"
+                val tbTxt = barMetrics?.takerBuyPct?.let { " TB %.0f%%".format(Locale.US, it) } ?: ""
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 74.dp, bottom = 26.dp)
-                        .clickable { viewModel.requestReturnToLatest() }
+                        .align(Alignment.TopStart)
+                        .padding(start = 8.dp, end = 100.dp, top = 3.dp, bottom = 3.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(DebugPanelBg.copy(alpha = 0.84f))
+                        .border(1.dp, ElevatedBorder, RoundedCornerShape(5.dp))
+                        .clickable { onOpenSettingsTab(IndicatorSettingsTab.RAVV) }
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = "Latest →",
-                        color = CyanAbsorption,
+                        text = "P1 ${state.activeSymbol} ${state.activeTimeframe.label} ($chgTxt$tbTxt) · RAVV(${if (state.showRavv) "ON" else "OFF"}) ADX $adxTxt VWAP $vwapTxt",
+                        color = LightText.copy(alpha = 0.92f),
                         fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        style = TabularStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "RAVV Settings",
+                        tint = SkyExit,
+                        modifier = Modifier.size(12.dp)
                     )
                 }
-            }
-        }
 
-        if (state.isLoadingChart) {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                CircularProgressIndicator(color = AccentBlue)
-                Text("Connecting Binance USD-M Futures (${state.activeSymbol})…", color = GrayText, fontSize = 12.sp)
+                // Contextual `+` Quick-Order menu anchored right beside the crosshair price pill
+                val activeMenu = quickOrderMenu
+                if (activeMenu != null) {
+                    val (menuPrice, anchorPx) = activeMenu
+                    val formattedPrice = formatPriceShort(menuPrice, state.priceDecimals)
+                    val pctVsLive = effectiveLivePrice?.let { ChartCrosshairMath.computePctFromLivePrice(menuPrice, it) }
+                    val refCurrent = activePos?.currentPrice?.takeIf { it > 0.0 } ?: effectiveLivePrice ?: 0.0
+                    val slValid = activePos != null && refCurrent > 0.0 && (
+                        (activePos.side == OrderSide.LONG && menuPrice < refCurrent) ||
+                            (activePos.side == OrderSide.SHORT && menuPrice > refCurrent)
+                        )
+                    val tpValid = activePos != null && refCurrent > 0.0 && (
+                        (activePos.side == OrderSide.LONG && menuPrice > refCurrent) ||
+                            (activePos.side == OrderSide.SHORT && menuPrice < refCurrent)
+                        )
+
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(anchorPx.x.roundToInt(), anchorPx.y.roundToInt()) }
+                            .size(1.dp)
+                    ) {
+                        DropdownMenu(
+                            expanded = true,
+                            onDismissRequest = { quickOrderMenu = null },
+                            containerColor = CardBackground
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    val deltaStr = pctVsLive?.let { " (${"%+.2f%%".format(Locale.US, it)})" }.orEmpty()
+                                    Text(
+                                        text = "${state.activeSymbol} @ $formattedPrice$deltaStr",
+                                        color = GrayText,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = TabularStyle
+                                    )
+                                },
+                                enabled = false,
+                                onClick = {}
+                            )
+                            HorizontalDivider(color = ElevatedBorder, thickness = 0.5.dp)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Limit LONG @ $formattedPrice",
+                                        color = GreenPositive,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = TabularStyle
+                                    )
+                                },
+                                onClick = {
+                                    quickOrderMenu = null
+                                    viewModel.placeQuickLimitOrder(OrderSide.LONG, menuPrice)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Limit SHORT @ $formattedPrice",
+                                        color = CoralNegative,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = TabularStyle
+                                    )
+                                },
+                                onClick = {
+                                    quickOrderMenu = null
+                                    viewModel.placeQuickLimitOrder(OrderSide.SHORT, menuPrice)
+                                }
+                            )
+                            if (activePos != null) {
+                                HorizontalDivider(color = ElevatedBorder, thickness = 0.5.dp)
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Set SL @ $formattedPrice",
+                                                color = if (slValid) CoralNegative else GrayText,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                style = TabularStyle
+                                            )
+                                            if (!slValid) {
+                                                Text(
+                                                    text = "${activePos.side.label} SL must be ${if (activePos.side == OrderSide.LONG) "<" else ">"} live",
+                                                    color = MutedText,
+                                                    fontSize = 9.sp
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        quickOrderMenu = null
+                                        viewModel.quickSetPositionSl(activePos.id, menuPrice)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Set TP @ $formattedPrice",
+                                                color = if (tpValid) GreenPositive else GrayText,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                style = TabularStyle
+                                            )
+                                            if (!tpValid) {
+                                                Text(
+                                                    text = "${activePos.side.label} TP must be ${if (activePos.side == OrderSide.LONG) ">" else "<"} live",
+                                                    color = MutedText,
+                                                    fontSize = 9.sp
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        quickOrderMenu = null
+                                        viewModel.quickSetPositionTp(activePos.id, menuPrice)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Floating "Latest →" pill (ported from DMIATRL2 ChartScreen.kt)
+                if (isScrolledAway) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = DebugPanelBg.copy(alpha = 0.92f),
+                        border = BorderStroke(1.dp, CyanAbsorption),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 74.dp, bottom = 26.dp)
+                            .clickable { viewModel.requestReturnToLatest() }
+                    ) {
+                        Text(
+                            text = "Latest →",
+                            color = CyanAbsorption,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             }
-        } else if (state.errorMessage != null && candles.isEmpty()) {
-            Column(
-                modifier = Modifier.align(Alignment.Center).padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("Feed Error: ${state.errorMessage}", color = CoralNegative, fontSize = 12.sp)
-                Text(
-                    "Tap Retry",
-                    color = AccentBlue,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(CardBackground)
-                        .clickable { viewModel.switchMarket(state.activeSymbol, state.activeTimeframe) }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                )
+
+            if (state.isLoadingChart) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(color = AccentBlue)
+                    Text("Connecting Binance USD-M Futures (${state.activeSymbol})…", color = GrayText, fontSize = 12.sp)
+                }
+            } else if (state.errorMessage != null && candles.isEmpty()) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Feed Error: ${state.errorMessage}", color = CoralNegative, fontSize = 12.sp)
+                    Text(
+                        "Tap Retry",
+                        color = AccentBlue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(CardBackground)
+                            .clickable { viewModel.switchMarket(state.activeSymbol, state.activeTimeframe) }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun TopWorkspaceBar(
+private fun ChartToolbarStrip(
+    crosshairLockEnabled: Boolean,
+    crosshairMagnetEnabled: Boolean,
+    measureModeEnabled: Boolean,
+    showClear: Boolean,
+    onToggleCrosshairLock: () -> Unit,
+    onToggleMagnet: () -> Unit,
+    onToggleMeasure: () -> Unit,
+    onClear: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF14161B))
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ChartToolButton(
+            icon = if (crosshairLockEnabled) Icons.Default.Lock else Icons.Default.LockOpen,
+            label = "Crosshair Lock",
+            active = crosshairLockEnabled,
+            activeColor = CyanAbsorption,
+            onClick = onToggleCrosshairLock
+        )
+        ChartToolButton(
+            icon = Icons.Default.MyLocation,
+            label = "Magnet",
+            active = crosshairMagnetEnabled,
+            activeColor = AmberWarning,
+            onClick = onToggleMagnet
+        )
+        ChartToolButton(
+            icon = Icons.Default.Straighten,
+            label = "Range",
+            active = measureModeEnabled,
+            activeColor = AccentBlue,
+            onClick = onToggleMeasure
+        )
+        if (showClear) {
+            ChartToolButton(
+                icon = Icons.Default.Close,
+                label = "Clear",
+                active = true,
+                activeColor = CoralNegative,
+                onClick = onClear
+            )
+        }
+        Spacer(modifier = Modifier.width(4.dp))
+        val hint = when {
+            measureModeEnabled -> "Drag or tap 2 bars to measure · Pinch zooms"
+            crosshairLockEnabled -> "Single-finger drag scrubs · Pinch zooms"
+            else -> "Hold 200ms or tap to inspect · Drag to pan"
+        }
+        Text(
+            text = hint,
+            color = MutedText,
+            fontSize = 9.sp
+        )
+    }
+}
+
+@Composable
+private fun ChartToolButton(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(if (active) activeColor.copy(alpha = 0.20f) else CardBackground)
+            .border(1.dp, if (active) activeColor else ElevatedBorder, RoundedCornerShape(5.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (active) activeColor else GrayText,
+            modifier = Modifier.size(13.dp)
+        )
+        Text(
+            text = label,
+            color = if (active) activeColor else GrayText,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+internal fun TopWorkspaceBar(
     symbol: String,
     livePrice: Double,
     priceDecimals: Int,
@@ -509,8 +871,12 @@ private fun TopWorkspaceBar(
     cadenceMs: Long,
     showRavv: Boolean,
     regimeShadeMode: RegimeShadeMode,
+    showPane2: Boolean,
+    showPane3: Boolean,
     pane2Mode: Pane2Mode,
     pane3Mode: Pane3Mode,
+    crosshairLockEnabled: Boolean,
+    crosshairMagnetEnabled: Boolean,
     tradeCount: Int,
     baselineCount: Int,
     onOpenSymbolPicker: () -> Unit,
@@ -519,109 +885,323 @@ private fun TopWorkspaceBar(
     onSelectRegimeShade: (RegimeShadeMode) -> Unit,
     onSelectPane2: (Pane2Mode) -> Unit,
     onSelectPane3: (Pane3Mode) -> Unit,
+    onToggleCrosshairLock: () -> Unit,
+    onToggleCrosshairMagnet: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenJournal: () -> Unit
 ) {
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .background(DebugPanelBg)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        val isCompactWidth = maxWidth < 600.dp
+        val priceText = if (livePrice > 0.0) formatPriceShort(livePrice, priceDecimals) else "—"
+        val changeText = "${if (change24hPct >= 0) "+" else ""}${"%.2f".format(Locale.US, change24hPct)}%"
+        val changeColor = if (change24hPct >= 0) GreenPositive else CoralNegative
+
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(CardBackground)
-                .border(1.dp, ElevatedBorder, RoundedCornerShape(8.dp))
-                .clickable { onOpenSymbolPicker() }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(symbol, color = LightText, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
-            Icon(Icons.Default.ArrowDropDown, contentDescription = "Switch symbol", tint = GrayText, modifier = Modifier.size(18.dp))
-        }
+            // Left pinned: Symbol Picker + Live Price
+            // Compact widths stack vertically & cap max width so long tickers (e.g. 1000PEPEUSDT)
+            // never squeeze the middle scrollable control strip on 360dp portrait screens.
+            if (isCompactWidth) {
+                Column(
+                    modifier = Modifier.widthIn(max = 136.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(CardBackground)
+                            .border(1.dp, ElevatedBorder, RoundedCornerShape(6.dp))
+                            .clickable { onOpenSymbolPicker() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = symbol,
+                            color = LightText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Icon(
+                            Icons.Default.ArrowDropDown,
+                            contentDescription = "Switch symbol",
+                            tint = GrayText,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = priceText,
+                            color = LightText,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TabularStyle,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Text(
+                            text = changeText,
+                            color = changeColor,
+                            fontSize = 9.5.sp,
+                            style = TabularStyle,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CardBackground)
+                            .border(1.dp, ElevatedBorder, RoundedCornerShape(8.dp))
+                            .clickable { onOpenSymbolPicker() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = symbol,
+                            color = LightText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Icon(
+                            Icons.Default.ArrowDropDown,
+                            contentDescription = "Switch symbol",
+                            tint = GrayText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
 
-        Column {
-            Text(
-                text = if (livePrice > 0.0) formatPriceShort(livePrice, priceDecimals) else "—",
-                color = LightText,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                style = TabularStyle
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "${if (change24hPct >= 0) "+" else ""}${"%.2f".format(Locale.US, change24hPct)}%",
-                    color = if (change24hPct >= 0) GreenPositive else CoralNegative,
-                    fontSize = 10.sp,
-                    style = TabularStyle
+                    Column {
+                        Text(
+                            text = priceText,
+                            color = LightText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TabularStyle,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = changeText,
+                                color = changeColor,
+                                fontSize = 10.sp,
+                                style = TabularStyle,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            fundingRatePct?.let {
+                                Text(
+                                    text = "F ${"%+.4f".format(Locale.US, it)}%",
+                                    color = GrayText,
+                                    fontSize = 10.sp,
+                                    style = TabularStyle,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(modifier = Modifier.width(1.dp).height(24.dp).background(ElevatedBorder))
+
+            // Middle scrollable controls: 1m..1h, RAVV, Shade, P2, P3, Crosshair Lock, Magnet, WS pill
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Timeframe.STUDIO_TABS.forEach { tf ->
+                        val sel = tf == activeTimeframe
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (sel) AccentBlue else CardBackground)
+                                .clickable { onSelectTimeframe(tf) }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                tf.label,
+                                color = if (sel) Color.White else GrayText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                ChipToggle("RAVV", showRavv, onClick = onToggleRavv)
+                EnumDropdownChip(
+                    label = "Shade: ${regimeShadeMode.label}",
+                    options = RegimeShadeMode.entries,
+                    optionLabel = { it.label },
+                    onSelect = onSelectRegimeShade
                 )
-                fundingRatePct?.let {
+                EnumDropdownChip(
+                    label = if (showPane2) "P2: ${pane2Mode.label}" else "P2: Off",
+                    options = Pane2Mode.entries,
+                    optionLabel = { it.label },
+                    dimmed = !showPane2,
+                    onSelect = onSelectPane2
+                )
+                EnumDropdownChip(
+                    label = if (showPane3) "P3: ${pane3Mode.label}" else "P3: Off",
+                    options = Pane3Mode.entries,
+                    optionLabel = { it.label },
+                    dimmed = !showPane3,
+                    onSelect = onSelectPane3
+                )
+                ChartToolButton(
+                    icon = if (crosshairLockEnabled) Icons.Default.Lock else Icons.Default.LockOpen,
+                    label = "Lock",
+                    active = crosshairLockEnabled,
+                    activeColor = CyanAbsorption,
+                    onClick = onToggleCrosshairLock
+                )
+                ChartToolButton(
+                    icon = Icons.Default.MyLocation,
+                    label = "Magnet",
+                    active = crosshairMagnetEnabled,
+                    activeColor = AmberWarning,
+                    onClick = onToggleCrosshairMagnet
+                )
+
+                val wsColor = when (wsState) {
+                    WsConnectionState.CONNECTED -> RavvBrightGreen
+                    WsConnectionState.CONNECTING, WsConnectionState.SUBSCRIBING, WsConnectionState.RECONNECTING -> AmberWarning
+                    WsConnectionState.IDLE -> MutedText
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CardBackground)
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(wsColor))
                     Text(
-                        text = "F ${"%+.4f".format(Locale.US, it)}%",
+                        "${wsState.label} · ${cadenceMs}ms",
                         color = GrayText,
-                        fontSize = 10.sp,
-                        style = TabularStyle
+                        fontSize = 9.sp,
+                        style = TabularStyle,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
-        }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            Timeframe.STUDIO_TABS.forEach { tf ->
-                val sel = tf == activeTimeframe
+            Box(modifier = Modifier.width(1.dp).height(24.dp).background(ElevatedBorder))
+
+            // Right pinned: Indicator & Chart Settings icon button + Harvest/Journal icon button
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(if (sel) AccentBlue else CardBackground)
-                        .clickable { onSelectTimeframe(tf) }
-                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(CardBackground)
+                        .border(1.dp, ElevatedBorder, RoundedCornerShape(7.dp))
+                        .clickable { onOpenSettings() },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(tf.label, color = if (sel) Color.White else GrayText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "Indicator & Chart Settings",
+                        tint = LightText,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+
+                if (isCompactWidth) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(AccentBlue.copy(alpha = 0.22f))
+                            .border(1.dp, AccentBlue.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
+                            .clickable { onOpenJournal() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = "Journal & Export (ML $tradeCount/$baselineCount)",
+                            tint = LightText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        if (tradeCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(3.dp)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(RavvBrightGreen)
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(AccentBlue.copy(alpha = 0.22f))
+                            .border(1.dp, AccentBlue.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
+                            .clickable { onOpenJournal() }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = "Journal & Export",
+                            tint = LightText,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "ML $tradeCount/$baselineCount",
+                            color = LightText,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TabularStyle,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
-        }
-
-        ChipToggle("RAVV", showRavv, onClick = onToggleRavv)
-        EnumDropdownChip("Shade: ${regimeShadeMode.label}", RegimeShadeMode.entries, { it.label }, onSelectRegimeShade)
-        EnumDropdownChip("P2: ${pane2Mode.label}", Pane2Mode.entries, { it.label }, onSelectPane2)
-        EnumDropdownChip("P3: ${pane3Mode.label}", Pane3Mode.entries, { it.label }, onSelectPane3)
-
-        val wsColor = when (wsState) {
-            WsConnectionState.CONNECTED -> RavvBrightGreen
-            WsConnectionState.CONNECTING, WsConnectionState.SUBSCRIBING, WsConnectionState.RECONNECTING -> AmberWarning
-            WsConnectionState.IDLE -> MutedText
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(CardBackground)
-                .padding(horizontal = 7.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(wsColor))
-            Text("${wsState.label} · ${cadenceMs}ms", color = GrayText, fontSize = 9.sp, style = TabularStyle)
-        }
-
-        IconButton(onClick = onOpenSettings, modifier = Modifier.size(32.dp)) {
-            Icon(Icons.Default.Tune, contentDescription = "Indicator settings", tint = LightText, modifier = Modifier.size(18.dp))
-        }
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(7.dp))
-                .background(AccentBlue.copy(alpha = 0.22f))
-                .border(1.dp, AccentBlue.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
-                .clickable { onOpenJournal() }
-                .padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(Icons.Default.History, contentDescription = "Journal & Export", tint = LightText, modifier = Modifier.size(14.dp))
-            Text("ML $tradeCount/$baselineCount", color = LightText, fontSize = 10.sp, fontWeight = FontWeight.Bold, style = TabularStyle)
         }
     }
     HorizontalDivider(color = ElevatedBorder, thickness = 1.dp)
@@ -651,14 +1231,21 @@ private fun LiveTelemetryStrip(state: StudioUiState) {
         HudBadge("SMPE", "%.2f".format(Locale.US, row.card3.capitalRatio), CyanAbsorption)
         HudBadge("VALT", "%.2fx${if (row.valtState.isDeadMarket) " DEAD" else ""}".format(Locale.US, row.valtState.volScaleFactor), if (row.valtState.isDeadMarket) CoralNegative else GreenPositive)
         rawInt?.let {
-            HudBadge("RAW", "%.2f%%".format(Locale.US, it.rawMovePct), if (it.isRising) RavvBrightGreen else CoralNegative)
+            val rawCol = Color(
+                parseColorHexToArgb(
+                    if (it.isRising) state.indicatorSettings.rawRiseColorHex else state.indicatorSettings.rawFallColorHex,
+                    if (it.isRising) 0xFF00E676L else 0xFFFF5252L
+                )
+            )
+            HudBadge("RAW", "%.2f%%".format(Locale.US, it.rawMovePct), rawCol)
         }
         tsi?.let {
+            val ind = state.indicatorSettings
             val tsiCol = when {
-                it.tsi >= 80.0 -> RavvBrightGreen
-                it.tsi >= 60.0 -> Color(0xFFB2FF59)
-                it.tsi >= 40.0 -> Color(0xFFFFEB3B)
-                else -> CoralNegative
+                it.tsi >= 80.0 -> Color(parseColorHexToArgb(ind.tsiStrongColorHex, 0xFF00E676L))
+                it.tsi >= 60.0 -> Color(parseColorHexToArgb(ind.tsiModColorHex, 0xFFB2FF59L))
+                it.tsi >= 40.0 -> Color(parseColorHexToArgb(ind.tsiNeutColorHex, 0xFFFFEB3BL))
+                else -> Color(parseColorHexToArgb(ind.tsiDeadColorHex, 0xFFFF5252L))
             }
             HudBadge("TSI", "%.1f%% (%s)".format(Locale.US, it.tsi, it.statusText.split(" ").first()), tsiCol)
         }
@@ -696,6 +1283,7 @@ private fun <T> EnumDropdownChip(
     label: String,
     options: List<T>,
     optionLabel: (T) -> String,
+    dimmed: Boolean = false,
     onSelect: (T) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -703,14 +1291,21 @@ private fun <T> EnumDropdownChip(
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(5.dp))
-                .background(CardBackground)
+                .background(if (dimmed) AppBackground else CardBackground)
                 .border(1.dp, ElevatedBorder, RoundedCornerShape(5.dp))
                 .clickable { expanded = true }
                 .padding(horizontal = 7.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(label, color = LightText, fontSize = 10.sp, fontWeight = FontWeight.Medium)
-            Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = GrayText, modifier = Modifier.size(14.dp))
+            Text(
+                text = label,
+                color = if (dimmed) MutedText else LightText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+            Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = if (dimmed) MutedText else GrayText, modifier = Modifier.size(14.dp))
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEach { opt ->

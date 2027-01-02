@@ -1,7 +1,10 @@
 package com.siam.perpradartradingstudio.ui.chart
 
+import com.siam.perpradartradingstudio.data.model.ChartAxisTimezone
 import java.math.BigDecimal
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -16,6 +19,89 @@ data class BarReadoutMetrics(
     val changePct: Double?,
     val takerBuyPct: Double?,
     val netDelta: Double?
+)
+
+/**
+ * Active chart pane targeted by the crosshair horizontal line & right-axis readout pill.
+ */
+enum class CrosshairPane {
+    MAIN,
+    VOLUME,
+    PANE_2,
+    PANE_3
+}
+
+/**
+ * Value formatting families for sub-pane crosshair right-axis slate pills.
+ */
+enum class SubPaneValueFormat {
+    VOLUME,
+    SIGNED_PERCENT,
+    PERCENT,
+    INDEX_0_100,
+    MULTIPLIER_X
+}
+
+/**
+ * Horizontal anchor side for the Pane 1 auto-flipping floating OHLCV + telemetry HUD.
+ */
+enum class HudHorizontalSide {
+    LEFT,
+    RIGHT
+}
+
+/**
+ * Vertical layout bounds and value scale for a single chart pane.
+ * `[paneTop, paneBottom]` covers the clipped pane container (hit-testing and pill clamping),
+ * while `[plotTop, plotBottom]` covers the exact value-mapped plotting span.
+ */
+data class PaneScaleMetrics(
+    val pane: CrosshairPane,
+    val paneTop: Float = 0f,
+    val paneH: Float = 0f,
+    val plotTop: Float = paneTop,
+    val plotH: Float = paneH,
+    val minVal: Double = 0.0,
+    val maxVal: Double = 1.0,
+    val tickStep: Double = 0.0
+) {
+    val paneBottom: Float get() = paneTop + paneH
+    val plotBottom: Float get() = plotTop + plotH
+    val isValid: Boolean
+        get() = paneH.isFinite() && paneH > 0f &&
+            plotH.isFinite() && plotH > 0f &&
+            paneTop.isFinite() && plotTop.isFinite() &&
+            minVal.isFinite() && maxVal.isFinite() && maxVal > minVal
+}
+
+/**
+ * Two-point timestamp & price anchor for the inline Range / Measure ruler tool.
+ */
+data class ChartMeasureRange(
+    val startOpenTimeMs: Long,
+    val startPrice: Double,
+    val endOpenTimeMs: Long,
+    val endPrice: Double
+)
+
+/**
+ * Computed measurement metrics for the inline floating range badge.
+ */
+data class RangeMeasureSummary(
+    val priceDelta: Double,
+    val pctDelta: Double,
+    val barCount: Int,
+    val durationMs: Long,
+    val formattedDuration: String,
+    val isPositive: Boolean
+)
+
+/**
+ * Computed horizontal placement of the Pane 1 floating OHLCV + telemetry HUD.
+ */
+data class FloatingHudPlacement(
+    val side: HudHorizontalSide,
+    val leftPx: Float
 )
 
 /**
@@ -124,6 +210,33 @@ object ChartCrosshairMath {
         val maxIdx = candleCount - 1
         if (rawIdx > maxIdx + emptyMarginBars || rawIdx < -emptyMarginBars) return null
         return rawIdx.roundToInt().coerceIn(0, maxIdx)
+    }
+
+    /**
+     * Clamping variant of [mapTouchToCandleIndex] for active scrubbing, edge auto-scrolling, and
+     * range dragging: smoothly clamps to `[0, candleCount - 1]` when the pointer enters empty
+     * left/right padding (such as the `24.dp` right-edge auto-scroll zone when `scrollRightOffsetBars > 0.5f`)
+     * so candle snapping, Y price, and sub-pane readouts never freeze.
+     */
+    fun mapScrubTouchToCandleIndex(
+        touchX: Float,
+        touchY: Float,
+        plotW: Float,
+        usableH: Float,
+        barWidthPx: Float,
+        scrollRightOffsetBars: Float,
+        candleCount: Int
+    ): Int? {
+        if (candleCount <= 0 || plotW <= 0f || usableH <= 0f || barWidthPx <= 0f) return null
+        if (!touchX.isFinite() || !touchY.isFinite() || !scrollRightOffsetBars.isFinite()) return null
+        val clampedX = touchX.coerceIn(0f, plotW)
+        val clampedY = touchY.coerceIn(0f, usableH)
+        if (clampedY < 0f || clampedY > usableH) return null
+
+        val rightSlot = (candleCount - 1) + scrollRightOffsetBars
+        val rawIdx = rightSlot - ((plotW - clampedX) / barWidthPx)
+        if (!rawIdx.isFinite()) return null
+        return rawIdx.roundToInt().coerceIn(0, candleCount - 1)
     }
 
     /**
@@ -586,5 +699,437 @@ object ChartCrosshairMath {
             a >= 10.0 -> String.format(Locale.US, "%.1f", volume)
             else -> String.format(Locale.US, "%.2f", volume)
         }
+    }
+
+    /**
+     * Resolves which chart pane contains pointer [touchY] using each pane's vertical container bounds.
+     * Returns `null` when [touchY] is non-finite or falls outside all active panes (e.g., time axis).
+     */
+    fun detectCrosshairPane(
+        touchY: Float,
+        panes: List<PaneScaleMetrics>
+    ): PaneScaleMetrics? {
+        if (!touchY.isFinite() || panes.isEmpty()) return null
+        val active = panes.filter { it.paneH.isFinite() && it.paneH > 0f && it.paneTop.isFinite() }
+        if (active.isEmpty()) return null
+        val lastIdx = active.lastIndex
+        for (i in active.indices) {
+            val p = active[i]
+            val inside = if (i == lastIdx) {
+                touchY >= p.paneTop && touchY <= p.paneBottom
+            } else {
+                touchY >= p.paneTop && touchY < p.paneBottom
+            }
+            if (inside) return p
+        }
+        return null
+    }
+
+    /**
+     * Converts a pointer Y coordinate inside a sub-pane into its linearly mapped data value
+     * within `[metrics.minVal, metrics.maxVal]`, clamping pointer Y inside `[plotTop, plotBottom]`.
+     */
+    fun valueForSubPaneY(
+        touchY: Float,
+        metrics: PaneScaleMetrics
+    ): Double? {
+        if (!touchY.isFinite() || !metrics.isValid) return null
+        val clampedY = touchY.coerceIn(metrics.plotTop, metrics.plotBottom)
+        val frac = ((clampedY - metrics.plotTop) / metrics.plotH).toDouble().coerceIn(0.0, 1.0)
+        val raw = metrics.maxVal - frac * (metrics.maxVal - metrics.minVal)
+        if (!raw.isFinite()) return null
+        val clamped = raw.coerceIn(metrics.minVal, metrics.maxVal)
+        return if (abs(clamped) < 1e-12) 0.0 else clamped
+    }
+
+    /**
+     * Inverse of [valueForSubPaneY]: maps a sub-pane value back to screen Y inside `[plotTop, plotBottom]`.
+     */
+    fun yForSubPaneValue(
+        value: Double,
+        metrics: PaneScaleMetrics
+    ): Float? {
+        if (!value.isFinite() || !metrics.isValid) return null
+        val clamped = value.coerceIn(metrics.minVal, metrics.maxVal)
+        val frac = ((metrics.maxVal - clamped) / (metrics.maxVal - metrics.minVal)).toFloat().coerceIn(0f, 1f)
+        return metrics.plotTop + frac * metrics.plotH
+    }
+
+    /**
+     * Formats a hovered sub-pane value for the right-axis crosshair slate pill.
+     * Examples: `1.82M` (Volume), `+1.45%` (OI/Flow), `68.4` (TSI), `1.52x` (SMPE), `2.35%` (RIT).
+     */
+    fun formatSubPaneValue(
+        value: Double,
+        format: SubPaneValueFormat,
+        tickStep: Double = 0.0
+    ): String {
+        if (!value.isFinite()) return "--"
+        val clean = if (abs(value) < 1e-12) 0.0 else value
+        return when (format) {
+            SubPaneValueFormat.VOLUME -> formatVolumeCompact(clean.coerceAtLeast(0.0))
+            SubPaneValueFormat.SIGNED_PERCENT -> {
+                val absVal = abs(clean)
+                val dec = when {
+                    absVal >= 10.0 && (!tickStep.isFinite() || tickStep <= 0.0 || tickStep >= 0.5) -> 1
+                    absVal < 0.01 -> 4
+                    absVal < 0.1 -> 3
+                    else -> 2
+                }
+                val zeroThreshold = 0.5 * 10.0.pow(-dec.toDouble())
+                if (absVal < zeroThreshold) {
+                    "0.00%"
+                } else {
+                    String.format(Locale.US, "%+.${dec}f%%", clean)
+                }
+            }
+            SubPaneValueFormat.PERCENT -> {
+                val safe = if (abs(clean) < 0.005) 0.0 else clean
+                String.format(Locale.US, "%.2f%%", safe)
+            }
+            SubPaneValueFormat.INDEX_0_100 -> {
+                val safe = if (abs(clean) < 0.05) 0.0 else clean
+                String.format(Locale.US, "%.1f", safe)
+            }
+            SubPaneValueFormat.MULTIPLIER_X -> {
+                val stepDec = if (tickStep.isFinite() && tickStep > 0.0) {
+                    decimalsForStep(tickStep, maxDecimals = 4)
+                } else {
+                    2
+                }
+                val dec = max(2, stepDec).coerceAtMost(4)
+                val safe = if (abs(clean) < 0.5 * 10.0.pow(-dec.toDouble())) 0.0 else clean
+                String.format(Locale.US, "%.${dec}fx", safe)
+            }
+        }
+    }
+
+    /**
+     * Resolves a time-aligned indicator item matching [targetOpenTimeMs] without silently
+     * attributing another historical bar's telemetry on a timestamp miss:
+     * - Returns the exact timestamp match via O(1) [preferredIdx] fast path or binary search.
+     * - Only falls back to `items.last()` when [targetOpenTimeMs] is strictly newer than the last
+     *   aligned item (i.e. a live WebSocket bar rolled 1 bar ahead of the REST telemetry bundle).
+     * - Returns `null` for unaligned historical bars (so legends display `—`).
+     */
+    fun <T> resolveAlignedItemByTime(
+        items: List<T>,
+        preferredIdx: Int,
+        targetOpenTimeMs: Long?,
+        timeSelector: (T) -> Long
+    ): T? {
+        if (items.isEmpty()) return null
+        val direct = items.getOrNull(preferredIdx)
+        if (targetOpenTimeMs == null) {
+            return direct ?: items.lastOrNull()
+        }
+        if (direct != null && timeSelector(direct) == targetOpenTimeMs) {
+            return direct
+        }
+        var lo = 0
+        var hi = items.lastIndex
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val ts = timeSelector(items[mid])
+            when {
+                ts < targetOpenTimeMs -> lo = mid + 1
+                ts > targetOpenTimeMs -> hi = mid - 1
+                else -> return items[mid]
+            }
+        }
+        if (targetOpenTimeMs > timeSelector(items.last())) {
+            return items.last()
+        }
+        return null
+    }
+
+    /**
+     * Formats a distinct 2-character right-axis pill prefix for position and pending limit lines
+     * so pending limits (`LL` / `LS`) never collide visually with liquidation (`LI`).
+     */
+    fun formatPriceLineAxisPrefix(id: String, label: String): String {
+        val trimmed = label.trim()
+        if (id.startsWith("LIM_") || trimmed.startsWith("LIM", ignoreCase = true)) {
+            val upper = trimmed.uppercase(Locale.US)
+            return when {
+                upper.endsWith(" L") || upper.contains("LONG") -> "LL"
+                upper.endsWith(" S") || upper.contains("SHORT") -> "LS"
+                else -> "LM"
+            }
+        }
+        return trimmed.take(2).uppercase(Locale.US)
+    }
+
+    /**
+     * Resolves an open timestamp to its exact candle index or, if absent, the nearest candle index
+     * in an ascending [candles] list.
+     */
+    fun resolveNearestCandleIndex(candles: List<OhlcvCandle>, openTimeMs: Long): Int? {
+        if (candles.isEmpty()) return null
+        resolveCandleIndex(candles, openTimeMs)?.let { return it }
+        var lo = 0
+        var hi = candles.lastIndex
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val ts = candles[mid].openTimeMs
+            if (ts < openTimeMs) lo = mid + 1 else hi = mid - 1
+        }
+        val rightIdx = lo.coerceIn(0, candles.lastIndex)
+        val leftIdx = hi.coerceIn(0, candles.lastIndex)
+        val dLeft = abs(candles[leftIdx].openTimeMs - openTimeMs)
+        val dRight = abs(candles[rightIdx].openTimeMs - openTimeMs)
+        return if (dLeft <= dRight) leftIdx else rightIdx
+    }
+
+    /**
+     * Computes `ΔPrice`, `Δ%`, bar count, and human-readable duration for the inline Range/Measure badge.
+     */
+    fun computeRangeMeasure(
+        candles: List<OhlcvCandle>,
+        startOpenTimeMs: Long,
+        startPrice: Double,
+        endOpenTimeMs: Long,
+        endPrice: Double
+    ): RangeMeasureSummary? {
+        if (candles.isEmpty()) return null
+        if (!startPrice.isFinite() || startPrice <= 0.0 || !endPrice.isFinite() || endPrice <= 0.0) return null
+        if (startOpenTimeMs < 0L || endOpenTimeMs < 0L) return null
+
+        val sIdx = resolveNearestCandleIndex(candles, startOpenTimeMs) ?: return null
+        val eIdx = resolveNearestCandleIndex(candles, endOpenTimeMs) ?: return null
+        val rawDelta = endPrice - startPrice
+        val priceDelta = if (abs(rawDelta) < 1e-12) 0.0 else rawDelta
+        val rawPct = (priceDelta / startPrice) * 100.0
+        val pctDelta = if (abs(rawPct) < 1e-12) 0.0 else rawPct
+        if (!priceDelta.isFinite() || !pctDelta.isFinite()) return null
+
+        val barCount = abs(eIdx - sIdx)
+        val durationMs = abs(endOpenTimeMs - startOpenTimeMs)
+        return RangeMeasureSummary(
+            priceDelta = priceDelta,
+            pctDelta = pctDelta,
+            barCount = barCount,
+            durationMs = durationMs,
+            formattedDuration = formatElapsedDuration(durationMs),
+            isPositive = priceDelta >= 0.0
+        )
+    }
+
+    /**
+     * Formats an elapsed millisecond duration concisely (e.g. `0m`, `45s`, `35m`, `1h 10m`, `2h`, `1d 4h`).
+     */
+    fun formatElapsedDuration(durationMs: Long): String {
+        if (durationMs <= 0L) return "0m"
+        val totalSec = durationMs / 1_000L
+        if (totalSec < 60L) return "${totalSec}s"
+        val totalMin = totalSec / 60L
+        val days = totalMin / 1_440L
+        val hours = (totalMin % 1_440L) / 60L
+        val mins = totalMin % 60L
+        return buildString {
+            if (days > 0L) {
+                append("${days}d")
+                if (hours > 0L) append(" ${hours}h")
+                if (mins > 0L) append(" ${mins}m")
+            } else if (hours > 0L) {
+                append("${hours}h")
+                if (mins > 0L) append(" ${mins}m")
+            } else {
+                append("${mins}m")
+            }
+        }
+    }
+
+    /**
+     * Formats signed price delta using the symbol's fixed decimal [precision] (without auto-bumping
+     * small deltas to extra decimals).
+     */
+    fun formatRangePriceDelta(delta: Double, precision: Int): String {
+        if (!delta.isFinite()) return "--"
+        val dec = precision.coerceIn(0, 8)
+        val zeroThreshold = 0.5 * 10.0.pow(-dec.toDouble())
+        val clean = if (abs(delta) < zeroThreshold) 0.0 else delta
+        return String.format(Locale.US, "%+.${dec}f", clean)
+    }
+
+    /**
+     * Formats the two inline measurement badge lines:
+     * - Line 1: `+0.01240 (+11.82%)`
+     * - Line 2: `14 bars · 1h 10m`
+     */
+    fun formatRangeBadgeLines(summary: RangeMeasureSummary, precision: Int): Pair<String, String> {
+        val pricePart = formatRangePriceDelta(summary.priceDelta, precision)
+        val pctClean = if (abs(summary.pctDelta) < 0.005) 0.0 else summary.pctDelta
+        val pctPart = String.format(Locale.US, "%+.2f%%", pctClean)
+        val line1 = "$pricePart ($pctPart)"
+        val barLabel = if (summary.barCount == 1) "1 bar" else "${summary.barCount} bars"
+        val line2 = "$barLabel · ${summary.formattedDuration}"
+        return line1 to line2
+    }
+
+    /**
+     * Computes percentage distance of [targetPrice] from [livePrice] (`((target - live) / live) * 100`).
+     */
+    fun computePctFromLivePrice(targetPrice: Double, livePrice: Double): Double? {
+        if (!targetPrice.isFinite() || !livePrice.isFinite() || targetPrice <= 0.0 || livePrice <= 0.0) {
+            return null
+        }
+        val pct = ((targetPrice - livePrice) / livePrice) * 100.0
+        if (!pct.isFinite()) return null
+        return if (abs(pct) < 1e-12) 0.0 else pct
+    }
+
+    /**
+     * Auto-flips the floating Pane 1 OHLCV + telemetry HUD horizontally away from [crosshairX]
+     * so the user's finger never occludes the readout:
+     * - Crosshair on left half (`crosshairX < plotW / 2`) -> HUD placed on [HudHorizontalSide.RIGHT].
+     * - Crosshair on right half (`crosshairX >= plotW / 2`) -> HUD placed on [HudHorizontalSide.LEFT].
+     * Optional [previousSide] + [hysteresisPx] prevents midpoint flicker during live scrubbing,
+     * and [rightMarginPx] lets Main-pane mode reserve clearance for the `+` quick-order badge.
+     */
+    fun computeFloatingHudPlacement(
+        crosshairX: Float,
+        plotW: Float,
+        hudWidthPx: Float,
+        marginPx: Float = 8f,
+        previousSide: HudHorizontalSide? = null,
+        hysteresisPx: Float = 0f,
+        rightMarginPx: Float = marginPx
+    ): FloatingHudPlacement {
+        val safePlotW = if (plotW.isFinite() && plotW > 0f) plotW else 0f
+        val safeHudW = if (hudWidthPx.isFinite() && hudWidthPx > 0f) hudWidthPx else 0f
+        val safeLeftMargin = if (marginPx.isFinite() && marginPx > 0f) marginPx else 0f
+        val safeRightMargin = if (rightMarginPx.isFinite() && rightMarginPx > 0f) rightMarginPx else safeLeftMargin
+        val safeCx = if (crosshairX.isFinite()) crosshairX else safePlotW
+        val midX = safePlotW * 0.5f
+        val safeHyst = if (previousSide != null && hysteresisPx.isFinite() && hysteresisPx > 0f) hysteresisPx else 0f
+
+        val side = when (previousSide) {
+            HudHorizontalSide.LEFT ->
+                if (safeCx < midX - safeHyst) HudHorizontalSide.RIGHT else HudHorizontalSide.LEFT
+            HudHorizontalSide.RIGHT ->
+                if (safeCx > midX + safeHyst) HudHorizontalSide.LEFT else HudHorizontalSide.RIGHT
+            null ->
+                if (safeCx < midX) HudHorizontalSide.RIGHT else HudHorizontalSide.LEFT
+        }
+
+        val maxLeft = (safePlotW - safeHudW - safeRightMargin).coerceAtLeast(0f)
+        val minLeft = safeLeftMargin.coerceAtMost(maxLeft)
+        val leftPx = when (side) {
+            HudHorizontalSide.LEFT -> minLeft
+            HudHorizontalSide.RIGHT -> maxLeft
+        }
+        return FloatingHudPlacement(side = side, leftPx = leftPx)
+    }
+
+    /**
+     * Computes gentle horizontal auto-scroll delta (in bars) per tick when scrubbing within
+     * [edgeZonePx] (e.g. `24.dp`) of the left or right plot edge:
+     * - Left edge -> negative delta (decreases `scrollRightOffsetBars`, revealing older candles).
+     * - Right edge -> positive delta (increases `scrollRightOffsetBars`, revealing newer candles).
+     * - Interior safe zone -> `0f`.
+     */
+    fun computeEdgeAutoScrollBars(
+        touchX: Float,
+        plotW: Float,
+        edgeZonePx: Float,
+        maxBarsPerTick: Float = 0.65f
+    ): Float {
+        if (!touchX.isFinite() || !plotW.isFinite() || !edgeZonePx.isFinite() || !maxBarsPerTick.isFinite()) {
+            return 0f
+        }
+        if (plotW <= 0f || edgeZonePx <= 0f || maxBarsPerTick <= 0f) return 0f
+        val effectiveZone = min(edgeZonePx, plotW * 0.25f)
+        if (effectiveZone <= 0f) return 0f
+
+        return when {
+            touchX < effectiveZone -> {
+                val depth = ((effectiveZone - touchX.coerceAtLeast(0f)) / effectiveZone).coerceIn(0f, 1f)
+                -(0.25f + 0.75f * depth) * maxBarsPerTick
+            }
+            touchX > plotW - effectiveZone -> {
+                val depth = ((touchX.coerceAtMost(plotW) - (plotW - effectiveZone)) / effectiveZone).coerceIn(0f, 1f)
+                (0.25f + 0.75f * depth) * maxBarsPerTick
+            }
+            else -> 0f
+        }
+    }
+
+    /**
+     * Resolves the effective crosshair target pane: falls back to [mainMetrics] whenever a
+     * non-main sub-pane is disabled or has an invalid/empty scale (`!detected.isValid`), so
+     * tapping/scrubbing a disabled TSI/RIT pane or an all-hidden OI+Flow pane never produces a
+     * dead `subPaneValue = null` crosshair that suppresses the Main pane price readout.
+     */
+    fun resolveCrosshairTargetPane(
+        detected: PaneScaleMetrics?,
+        mainMetrics: PaneScaleMetrics
+    ): PaneScaleMetrics {
+        if (detected == null) return mainMetrics
+        if (detected.pane == CrosshairPane.MAIN) return detected
+        return if (detected.isValid) detected else mainMetrics
+    }
+
+    /**
+     * Pure-Kotlin hit test for clickable sub-pane header legend pills (e.g., Pane 2 & Pane 3).
+     * Strictly clamps each header's vertical hit box inside its owning pane's `[paneTop, paneBottom]`
+     * and horizontal hit box inside `[0f, plotW]` so touch targets never bleed across pane dividers.
+     */
+    fun hitTestPaneHeader(
+        touchX: Float,
+        touchY: Float,
+        plotW: Float,
+        headerHitPadPx: Float,
+        headerHitMinHeightPx: Float,
+        candidates: List<Triple<CrosshairPane, PaneScaleMetrics, FloatArray?>> // (pane, metrics, [left, top, right, bottom])
+    ): CrosshairPane? {
+        if (!touchX.isFinite() || !touchY.isFinite() || !plotW.isFinite() || plotW <= 0f) return null
+        val safePad = if (headerHitPadPx.isFinite()) headerHitPadPx.coerceAtLeast(0f) else 0f
+        val safeMinH = if (headerHitMinHeightPx.isFinite()) headerHitMinHeightPx.coerceAtLeast(0f) else 0f
+
+        for ((pane, metrics, rect) in candidates) {
+            if (rect == null || rect.size < 4) continue
+            if (!metrics.paneTop.isFinite() || !metrics.paneH.isFinite() || metrics.paneH <= 0f) continue
+            val rectTop = rect[1]
+            val rectRight = rect[2]
+            val rectBottom = rect[3]
+            if (!rectTop.isFinite() || !rectRight.isFinite() || !rectBottom.isFinite()) continue
+
+            val paneTop = metrics.paneTop
+            val paneBottom = metrics.paneBottom
+            val hitLeft = 0f
+            val hitRight = min(plotW, rectRight + safePad).coerceAtLeast(hitLeft)
+            val hitTop = max(paneTop, rectTop - 4f)
+            val hitBottom = min(paneBottom, max(rectBottom + 8f, rectTop + safeMinH))
+            if (hitBottom >= hitTop && touchX in hitLeft..hitRight && touchY in hitTop..hitBottom) {
+                return pane
+            }
+        }
+        return null
+    }
+
+    /**
+     * Compact timezone tag for the bottom-right chart axis corner cell (e.g. `UTC`, `EST`, `UTC+6`, `UTC+5:30`).
+     */
+    fun formatAxisTimezoneTag(
+        mode: ChartAxisTimezone,
+        timeZone: TimeZone,
+        sampleTimeMs: Long
+    ): String {
+        if (mode == ChartAxisTimezone.UTC) return "UTC"
+        val date = Date(sampleTimeMs)
+        val shortName = timeZone.getDisplayName(timeZone.inDaylightTime(date), TimeZone.SHORT, Locale.US)
+            .trim()
+        if (shortName.isNotEmpty() && shortName.length <= 5 && !shortName.startsWith("GMT", ignoreCase = true)) {
+            return shortName
+        }
+        val offsetMs = timeZone.getOffset(sampleTimeMs)
+        val totalMin = offsetMs / 60_000
+        if (totalMin == 0) return "UTC"
+        val sign = if (totalMin >= 0) "+" else "-"
+        val absMin = abs(totalMin)
+        val h = absMin / 60
+        val m = absMin % 60
+        return if (m == 0) "UTC$sign$h" else String.format(Locale.US, "UTC%s%d:%02d", sign, h, m)
     }
 }

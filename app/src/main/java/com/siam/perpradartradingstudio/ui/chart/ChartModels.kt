@@ -5,33 +5,24 @@ import com.siam.perpradartradingstudio.data.model.KlineCandle
 import com.siam.perpradartradingstudio.data.model.SymbolSession
 import com.siam.perpradartradingstudio.data.model.Timeframe
 import com.siam.perpradartradingstudio.data.network.ConflatedChartTick
+import com.siam.perpradartradingstudio.data.model.parseColorHexToArgb as parseModelColorHexToArgb
+import com.siam.perpradartradingstudio.data.model.sanitizeColorHex as sanitizeModelColorHex
 import kotlinx.serialization.Serializable
 import java.util.Locale
-
-private val COLOR_HEX_REGEX = Regex("^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
 
 /**
  * Validates `#RRGGBB` or `#AARRGGBB` color hex strings and returns an uppercase
  * normalized string, or [fallback] if malformed. Ported from DMIATRL2.
  */
-fun sanitizeColorHex(raw: String, fallback: String): String {
-    val trimmed = raw.trim()
-    return if (COLOR_HEX_REGEX.matches(trimmed)) trimmed.uppercase(Locale.US) else fallback
-}
+fun sanitizeColorHex(raw: String, fallback: String): String =
+    sanitizeModelColorHex(raw, fallback)
 
 /**
  * Parses `#RRGGBB` (opaque alpha `FF`) or `#AARRGGBB` to a packed 32-bit ARGB color long.
  * Returns [fallbackArgb] when malformed. Ported from DMIATRL2.
  */
-fun parseColorHexToArgb(raw: String, fallbackArgb: Long): Long {
-    val clean = raw.trim().removePrefix("#")
-    val parsed = when (clean.length) {
-        6 -> ("FF$clean").toLongOrNull(16)
-        8 -> clean.toLongOrNull(16)
-        else -> null
-    }
-    return parsed ?: fallbackArgb
-}
+fun parseColorHexToArgb(raw: String, fallbackArgb: Long): Long =
+    parseModelColorHexToArgb(raw, fallbackArgb)
 
 /**
  * Supported historical chart timeframes (Binance Futures compatible). Ported from DMIATRL2.

@@ -27,15 +27,16 @@ object TsiEngine {
     ): List<TsiPoint> {
         if (candles.isEmpty()) return emptyList()
 
-        val targetVol = settings.tsiTargetVolPct.coerceAtLeast(0.01)
-        val valtPeriod = settings.tsiValtPeriod.coerceAtLeast(1)
-        val adxLen = settings.tsiAdxLen.coerceAtLeast(2)
-        val adxThreshold = settings.tsiAdxThreshold
-        val zoneAtrMult = settings.tsiZoneAtrMult
-        val oiLookback = settings.tsiOiLookback.coerceAtLeast(1)
+        val safe = settings.validated()
+        val targetVol = safe.tsiTargetVolPct
+        val valtPeriod = safe.tsiValtPeriod
+        val adxLen = safe.tsiAdxLen
+        val adxThreshold = safe.tsiAdxThreshold
+        val zoneAtrMult = safe.tsiZoneAtrMult
+        val oiLookback = safe.tsiOiLookback
 
         // 1. Raw Intensity & VALT Engine
-        val rawMoves = candles.map { ValtEngine.rawMovePct(it, settings.tsiVolSource) }
+        val rawMoves = candles.map { ValtEngine.rawMovePct(it, safe.tsiVolSource) }
         val yardsticks = WilderDmi.sma(rawMoves, valtPeriod)
 
         // 2. ADX-Anchored VWAP Baseline (30% Weight)

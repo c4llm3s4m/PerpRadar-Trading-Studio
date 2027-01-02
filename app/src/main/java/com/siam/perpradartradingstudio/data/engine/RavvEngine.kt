@@ -20,11 +20,13 @@ object RavvEngine {
     ): List<RavvPoint> {
         if (candles.isEmpty()) return emptyList()
 
-        val adxLen = settings.ravvAdxLen.coerceAtLeast(2)
-        val threshold = settings.ravvAdxThreshold
-        val mult1 = settings.ravvMult1
-        val mult2 = settings.ravvMult2
-        val mult3 = settings.ravvMult3
+        val safe = settings.validated()
+        val adxLen = safe.ravvAdxLen
+        val threshold = safe.ravvAdxThreshold
+        val mult1 = safe.ravvMult1
+        val mult2 = safe.ravvMult2
+        val mult3 = safe.ravvMult3
+        val priceSource = safe.ravvPriceSource
 
         val dmiBars = WilderDmi.dmi(candles, diLength = adxLen, adxSmoothing = adxLen)
         val out = ArrayList<RavvPoint>(candles.size)
@@ -35,7 +37,7 @@ object RavvEngine {
 
         for (i in candles.indices) {
             val candle = candles[i]
-            val src = candle.hlc3
+            val src = priceSource.extract(candle)
             val vol = candle.volume.coerceAtLeast(0.0)
             val adx = dmiBars[i].adx
             val prevAdx = if (i > 0) dmiBars[i - 1].adx else null

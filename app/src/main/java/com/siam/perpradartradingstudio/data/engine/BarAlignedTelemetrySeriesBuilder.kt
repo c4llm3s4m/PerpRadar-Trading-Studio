@@ -57,14 +57,20 @@ object BarAlignedTelemetrySeriesBuilder {
         latestConfirmedStage: String,
         latestIsChoppy: Boolean,
         settings: IndicatorSettings = IndicatorSettings(),
-        latestPolarityAgeBars: Int = 0
+        latestPolarityAgeBars: Int = 0,
+        latestStructuralScore: Int? = null,
+        latestTacticalScore: Int? = null,
+        latestInventoryScore: Int? = null,
+        latestCrowdingScore: Int? = null,
+        latestTradeabilityScore: Int? = null
     ): ChartIndicatorBundle {
         if (candles.isEmpty()) return ChartIndicatorBundle()
 
         val sortedCandles = candles.sortedBy { it.openTime }
-        val ravv = RavvEngine.evaluate(sortedCandles, settings)
-        val rawIntensity = RawIntensityEngine.evaluate(sortedCandles, settings)
-        val tsi = TsiEngine.evaluate(sortedCandles, openInterestHist, settings, timeframe = timeframe)
+        val safeSettings = settings.validated()
+        val ravv = RavvEngine.evaluate(sortedCandles, safeSettings)
+        val rawIntensity = RawIntensityEngine.evaluate(sortedCandles, safeSettings)
+        val tsi = TsiEngine.evaluate(sortedCandles, openInterestHist, safeSettings, timeframe = timeframe)
 
         val sortedOi = openInterestHist.filter { it.timestamp > 0L && it.oiContractsDouble > 0.0 }.sortedBy { it.timestamp }
         val sortedTop = topTraderPosition.filter { it.timestamp > 0L }.sortedBy { it.timestamp }
@@ -432,12 +438,16 @@ object BarAlignedTelemetrySeriesBuilder {
                     oiFundingRatePct = if (isLastBar && premiumIndex != null) fundingPct else null,
                     oiMarkIndexBasisPct = if (isLastBar && premiumIndex != null) basisPct else null,
                     valtVolScaleFactor = valtVolScale,
-                    crowdingRiskScore = crowdingScore,
+                    crowdingRiskScore = if (isLastBar) (latestCrowdingScore ?: crowdingScore) else crowdingScore,
                     ofActiveRegime = ofRegime,
                     confirmedStage = confirmedStage,
                     polarityAgeBars = polarityAgeBars,
                     valtIsDeadMarket = isDeadMarket,
-                    isChoppy = if (isLastBar) latestIsChoppy else (tradeabilityScore in 41..60)
+                    isChoppy = if (isLastBar) latestIsChoppy else (tradeabilityScore in 41..60),
+                    structuralDirectionScore = if (isLastBar) (latestStructuralScore ?: structuralScore) else structuralScore,
+                    tacticalDirectionScore = if (isLastBar) (latestTacticalScore ?: tacticalScore) else tacticalScore,
+                    inventoryScore = if (isLastBar) (latestInventoryScore ?: inventoryScore) else inventoryScore,
+                    tradeabilityScore = if (isLastBar) (latestTradeabilityScore ?: tradeabilityScore) else tradeabilityScore
                 )
             )
         }
@@ -447,7 +457,8 @@ object BarAlignedTelemetrySeriesBuilder {
             ravv = ravv,
             rawIntensity = rawIntensity,
             tsi = tsi,
-            alignedBars = aligned
+            alignedBars = aligned,
+            computedSettings = safeSettings
         )
     }
 }

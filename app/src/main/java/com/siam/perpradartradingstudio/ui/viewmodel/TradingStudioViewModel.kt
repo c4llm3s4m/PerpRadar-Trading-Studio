@@ -8,21 +8,28 @@ import com.siam.perpradartradingstudio.data.engine.FlowConsensusEngine
 import com.siam.perpradartradingstudio.data.engine.OiDeltaStreakTracker
 import com.siam.perpradartradingstudio.data.engine.OiFlowRegimeEngine
 import com.siam.perpradartradingstudio.data.engine.OrderFlowWyckoffEngine
+import com.siam.perpradartradingstudio.data.engine.RavvEngine
+import com.siam.perpradartradingstudio.data.engine.RawIntensityEngine
 import com.siam.perpradartradingstudio.data.engine.ScannerEvaluator
 import com.siam.perpradartradingstudio.data.engine.SmpeEngine
 import com.siam.perpradartradingstudio.data.engine.StageHysteresisTracker
 import com.siam.perpradartradingstudio.data.engine.TelemetryDerivedMetrics
+import com.siam.perpradartradingstudio.data.engine.TsiEngine
 import com.siam.perpradartradingstudio.data.engine.ValtEngine
 import com.siam.perpradartradingstudio.data.harvest.ExportBundleResult
 import com.siam.perpradartradingstudio.data.harvest.HarvestZipExporter
 import com.siam.perpradartradingstudio.data.harvest.TelemetryHarvester
+import com.siam.perpradartradingstudio.data.model.ChartAxisTimezone
 import com.siam.perpradartradingstudio.data.model.ChartIndicatorBundle
+import com.siam.perpradartradingstudio.data.model.ChartPaneSettings
 import com.siam.perpradartradingstudio.data.model.EntryTag
 import com.siam.perpradartradingstudio.data.model.ExitTag
 import com.siam.perpradartradingstudio.data.model.HarvestStatusSummary
 import com.siam.perpradartradingstudio.data.model.IndicatorSettings
+import com.siam.perpradartradingstudio.data.model.IndicatorSettingsTab
 import com.siam.perpradartradingstudio.data.model.KlineCandle
 import com.siam.perpradartradingstudio.data.model.MarketContextSnapshot
+import com.siam.perpradartradingstudio.data.model.OpenInterestHistResponse
 import com.siam.perpradartradingstudio.data.model.OrderSide
 import com.siam.perpradartradingstudio.data.model.OrderType
 import com.siam.perpradartradingstudio.data.model.Pane2Mode
@@ -43,12 +50,17 @@ import com.siam.perpradartradingstudio.data.network.ConflatedChartTick
 import com.siam.perpradartradingstudio.data.network.LatestTelemetryBuffer
 import com.siam.perpradartradingstudio.data.network.TickConflationBuffer
 import com.siam.perpradartradingstudio.data.network.WsStreamEvent
+import com.siam.perpradartradingstudio.data.settings.IndicatorSettingsStore
 import com.siam.perpradartradingstudio.data.trading.OrderActionResult
 import com.siam.perpradartradingstudio.data.trading.PaperTradingEngine
 import com.siam.perpradartradingstudio.data.trading.TradeExecutionCallback
+import com.siam.perpradartradingstudio.ui.chart.ChartMeasureRange
+import com.siam.perpradartradingstudio.ui.chart.CrosshairPane
 import com.siam.perpradartradingstudio.ui.chart.OiAvailabilityStatus
 import com.siam.perpradartradingstudio.ui.chart.formatPriceShort
 import com.siam.perpradartradingstudio.ui.chart.toOhlcvCandle
+import kotlin.math.floor
+import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -80,7 +92,6 @@ data class StudioUiState(
     val errorMessage: String? = null,
     val statusMessage: String? = null,
     val wsState: WsConnectionState = WsConnectionState.IDLE,
-    val conflationCadenceMs: Long = TickConflationBuffer.DEFAULT_CADENCE_MS,
     val priceDecimals: Int = 2,
     val livePrice: Double = 0.0,
     val liveChartTick: ConflatedChartTick? = null,
@@ -91,24 +102,37 @@ data class StudioUiState(
     val chartBundle: ChartIndicatorBundle = ChartIndicatorBundle(),
     val oiStatus: OiAvailabilityStatus = OiAvailabilityStatus.LOADING,
     val returnToLatestToken: Int = 0,
+    val clearAnnotationsToken: Int = 0,
     val crosshairOpenTimeMs: Long? = null,
     val crosshairPrice: Double? = null,
+    val crosshairPane: CrosshairPane = CrosshairPane.MAIN,
+    val crosshairSubPaneValue: Double? = null,
+    val measureModeEnabled: Boolean = false,
+    val measureRange: ChartMeasureRange? = null,
     val latestTelemetry: TelemetrySnapshot? = null,
     val btcContextStage: String? = null,
     val btcContextChange24h: Double? = null,
-    val includeBtcContext: Boolean = true,
-    val showRavv: Boolean = true,
-    val showRavvBarColors: Boolean = true,
-    val showIndicatorAxisPills: Boolean = true,
-    val regimeShadeMode: RegimeShadeMode = RegimeShadeMode.STAGE,
-    val pane2Mode: Pane2Mode = Pane2Mode.OI_FLOW,
-    val pane3Mode: Pane3Mode = Pane3Mode.SMPE_RATIO,
     val indicatorSettings: IndicatorSettings = IndicatorSettings(),
+    val chartPaneSettings: ChartPaneSettings = ChartPaneSettings(),
     val account: PaperAccountSnapshot = PaperAccountSnapshot(),
     val harvestRecords: List<TradeHarvestRecord> = emptyList(),
     val harvestStatus: HarvestStatusSummary = HarvestStatusSummary(),
     val lastExportResult: ExportBundleResult? = null
 ) {
+    val conflationCadenceMs: Long get() = chartPaneSettings.conflationCadenceMs
+    val crosshairLockEnabled: Boolean get() = chartPaneSettings.crosshairLockEnabled
+    val crosshairMagnetEnabled: Boolean get() = chartPaneSettings.crosshairMagnetEnabled
+    val includeBtcContext: Boolean get() = chartPaneSettings.includeBtcContext
+    val showRavv: Boolean get() = indicatorSettings.ravvEnabled
+    val showRavvBarColors: Boolean get() = indicatorSettings.ravvShowCandleColors
+    val showIndicatorAxisPills: Boolean get() = chartPaneSettings.showIndicatorAxisPills
+    val regimeShadeMode: RegimeShadeMode get() = chartPaneSettings.regimeShadeMode
+    val showPane2: Boolean get() = chartPaneSettings.showPane2
+    val showPane3: Boolean get() = chartPaneSettings.showPane3
+    val pane2Mode: Pane2Mode get() = chartPaneSettings.pane2Mode
+    val pane3Mode: Pane3Mode get() = chartPaneSettings.pane3Mode
+    val axisTimezone: ChartAxisTimezone get() = chartPaneSettings.axisTimezone
+
     val openPositionsForSymbol: List<PaperPosition>
         get() = account.openPositions.filter { it.symbol == activeSymbol }
 
@@ -145,6 +169,190 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
     private val btcSession = SymbolSession("BTCUSDT")
     companion object {
         internal const val KLINE_FRESHNESS_WINDOW_MS = 2_500L
+
+        /**
+         * Resolves which tab of the Indicator & Chart Settings sheet should open when tapping
+         * a specific chart pane header/legend pill.
+         */
+        fun resolveSettingsTabForPane(
+            pane: CrosshairPane,
+            pane2Mode: Pane2Mode,
+            pane3Mode: Pane3Mode
+        ): IndicatorSettingsTab = when (pane) {
+            CrosshairPane.MAIN -> IndicatorSettingsTab.RAVV
+            CrosshairPane.VOLUME -> IndicatorSettingsTab.CHART_PANES
+            CrosshairPane.PANE_2 -> when (pane2Mode) {
+                Pane2Mode.TSI -> IndicatorSettingsTab.TSI
+                Pane2Mode.RAW_INTENSITY -> IndicatorSettingsTab.RIT
+                Pane2Mode.OI_FLOW -> IndicatorSettingsTab.CHART_PANES
+            }
+            CrosshairPane.PANE_3 -> when (pane3Mode) {
+                Pane3Mode.TSI -> IndicatorSettingsTab.TSI
+                Pane3Mode.RAW_INTENSITY -> IndicatorSettingsTab.RIT
+                Pane3Mode.SMPE_RATIO,
+                Pane3Mode.FUNDING,
+                Pane3Mode.BASIS,
+                Pane3Mode.VALT_SCALE,
+                Pane3Mode.CROWDING -> IndicatorSettingsTab.CHART_PANES
+            }
+        }
+
+        /**
+         * Recomputes only the indicator series whose math inputs differ from the settings actually
+         * baked into [bundle] (`bundle.computedSettings`), or whose candle window changed.
+         *
+         * Diffing against `bundle.computedSettings` instead of UI state guarantees that cancelling
+         * an in-flight rebuild for one indicator (e.g. RAVV) when another indicator (e.g. TSI) is
+         * edited immediately after can never strand stale series on the canvas.
+         */
+        internal fun rebuildBundleIndicators(
+            bundle: ChartIndicatorBundle,
+            candles: List<KlineCandle>,
+            openInterestHist: List<OpenInterestHistResponse>,
+            timeframe: String,
+            targetSettings: IndicatorSettings
+        ): ChartIndicatorBundle {
+            val clean = targetSettings.validated()
+            if (candles.isEmpty()) return bundle.copy(computedSettings = clean)
+            val applied = bundle.computedSettings
+            val candlesChanged = bundle.candles.size != candles.size ||
+                bundle.candles.lastOrNull()?.openTime != candles.lastOrNull()?.openTime ||
+                bundle.candles.firstOrNull()?.openTime != candles.firstOrNull()?.openTime
+
+            val needRavv = candlesChanged ||
+                applied == null ||
+                clean.requiresRavvRecompute(applied) ||
+                bundle.ravv.size != candles.size
+            val needRaw = candlesChanged ||
+                applied == null ||
+                clean.requiresRawRecompute(applied) ||
+                bundle.rawIntensity.size != candles.size
+            val needTsi = candlesChanged ||
+                applied == null ||
+                clean.requiresTsiRecompute(applied) ||
+                bundle.tsi.size != candles.size
+
+            if (!needRavv && !needRaw && !needTsi) {
+                return if (bundle.computedSettings == clean) bundle else bundle.copy(computedSettings = clean)
+            }
+
+            val newRavv = if (needRavv) RavvEngine.evaluate(candles, clean) else bundle.ravv
+            val newRaw = if (needRaw) RawIntensityEngine.evaluate(candles, clean) else bundle.rawIntensity
+            val newTsi = if (needTsi) {
+                TsiEngine.evaluate(candles, openInterestHist, clean, timeframe = timeframe)
+            } else {
+                bundle.tsi
+            }
+            return bundle.copy(
+                candles = candles,
+                ravv = newRavv,
+                rawIntensity = newRaw,
+                tsi = newTsi,
+                computedSettings = clean
+            )
+        }
+
+        /**
+         * Merges a background-rebuilt indicator bundle onto [currentBundle] only when the
+         * candle window still matches [rebuilt]'s candles and [currentTargetSettings] has not
+         * drifted to require another engine recompute.
+         *
+         * Returns `null` when [currentBundle] has empty candles or changed concurrently so
+         * mismatched indicator series are never stamped onto a newer or empty candle list.
+         */
+        internal fun applyRebuiltIndicatorsIfMatching(
+            currentBundle: ChartIndicatorBundle,
+            rebuilt: ChartIndicatorBundle,
+            currentTargetSettings: IndicatorSettings,
+            rebuiltSettings: IndicatorSettings
+        ): ChartIndicatorBundle? {
+            if (currentBundle.candles.isEmpty() || rebuilt.candles.isEmpty()) return null
+            if (currentBundle.candles.size != rebuilt.candles.size) return null
+            if (currentBundle.candles.first().openTime != rebuilt.candles.first().openTime) return null
+            if (currentBundle.candles.last().openTime != rebuilt.candles.last().openTime) return null
+            if (currentTargetSettings.requiresAnyEngineRecompute(rebuiltSettings)) return null
+            return currentBundle.copy(
+                ravv = rebuilt.ravv,
+                rawIntensity = rebuilt.rawIntensity,
+                tsi = rebuilt.tsi,
+                computedSettings = rebuiltSettings
+            )
+        }
+
+        /**
+         * Reconciles an incoming REST/closed-bar [incomingBundle] against [currentBundle] when
+         * committing into UI state: if both cover the exact same candle window and [currentBundle]
+         * already has fresh indicator series matching [targetSettings] while [incomingBundle] was
+         * built with stale engine settings, preserves [currentBundle]'s fresh indicator overlays
+         * on top of [incomingBundle]'s updated aligned telemetry bars (preventing stale flashes).
+         */
+        internal fun reconcileIncomingBundleWithCurrentIndicators(
+            currentBundle: ChartIndicatorBundle,
+            incomingBundle: ChartIndicatorBundle,
+            targetSettings: IndicatorSettings
+        ): ChartIndicatorBundle {
+            val curApplied = currentBundle.computedSettings ?: return incomingBundle
+            val inApplied = incomingBundle.computedSettings
+            if (currentBundle.candles.isEmpty() || incomingBundle.candles.isEmpty()) return incomingBundle
+            val sameWindow = currentBundle.candles.size == incomingBundle.candles.size &&
+                currentBundle.candles.first().openTime == incomingBundle.candles.first().openTime &&
+                currentBundle.candles.last().openTime == incomingBundle.candles.last().openTime
+            if (!sameWindow) return incomingBundle
+            val curMatchesSizes = currentBundle.ravv.size == currentBundle.candles.size &&
+                currentBundle.rawIntensity.size == currentBundle.candles.size &&
+                currentBundle.tsi.size == currentBundle.candles.size
+            if (!curMatchesSizes) return incomingBundle
+            val incomingStale = inApplied == null || targetSettings.requiresAnyEngineRecompute(inApplied)
+            val currentFresh = !targetSettings.requiresAnyEngineRecompute(curApplied)
+            return if (incomingStale && currentFresh) {
+                incomingBundle.copy(
+                    ravv = currentBundle.ravv,
+                    rawIntensity = currentBundle.rawIntensity,
+                    tsi = currentBundle.tsi,
+                    computedSettings = curApplied
+                )
+            } else {
+                incomingBundle
+            }
+        }
+
+        internal fun syncSnapshotIndicators(
+            snapshot: TelemetrySnapshot,
+            bundle: ChartIndicatorBundle
+        ): TelemetrySnapshot {
+            val closedOpenMs = snapshot.closedCandle.openTime
+            return snapshot.copy(
+                ravv = bundle.ravv.lastOrNull { it.openTimeMs == closedOpenMs } ?: bundle.ravv.lastOrNull(),
+                rawIntensity = bundle.rawIntensity.lastOrNull { it.openTimeMs == closedOpenMs } ?: bundle.rawIntensity.lastOrNull(),
+                tsi = bundle.tsi.lastOrNull { it.openTimeMs == closedOpenMs } ?: bundle.tsi.lastOrNull()
+            )
+        }
+
+        /**
+         * Returns `true` when turning off `tsiEnabled` or `rawEnabled` invalidates the active
+         * sub-pane crosshair targeting a pane displaying that indicator.
+         */
+        internal fun shouldClearSubPaneCrosshairForIndicatorChange(
+            prev: IndicatorSettings,
+            next: IndicatorSettings,
+            crosshairPane: CrosshairPane,
+            pane2Mode: Pane2Mode,
+            pane3Mode: Pane3Mode
+        ): Boolean {
+            val tsiDisabled = prev.tsiEnabled && !next.tsiEnabled
+            val rawDisabled = prev.rawEnabled && !next.rawEnabled
+            if (!tsiDisabled && !rawDisabled) return false
+            return when (crosshairPane) {
+                CrosshairPane.PANE_2 ->
+                    (tsiDisabled && pane2Mode == Pane2Mode.TSI) ||
+                        (rawDisabled && pane2Mode == Pane2Mode.RAW_INTENSITY)
+                CrosshairPane.PANE_3 ->
+                    (tsiDisabled && pane3Mode == Pane3Mode.TSI) ||
+                        (rawDisabled && pane3Mode == Pane3Mode.RAW_INTENSITY)
+                CrosshairPane.MAIN,
+                CrosshairPane.VOLUME -> false
+            }
+        }
 
         /**
          * Resolves the consistent Last Trade Price after a REST telemetry poll merges with
@@ -451,11 +659,15 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
     private val wsLivePriceSeq = AtomicLong(0L)
     private val wsMarkSeq = AtomicLong(0L)
     private val marketSyncGeneration = AtomicLong(0L)
+    private val indicatorSettingsRevision = AtomicLong(0L)
 
     private fun sessionFor(symbol: String): SymbolSession {
         val norm = symbol.trim().uppercase(Locale.US)
         return sessionsBySymbol.getOrPut(norm) { SymbolSession(norm) }
     }
+
+    private val settingsStore = IndicatorSettingsStore.fromContext(app)
+    private val initialPersistedSettings = settingsStore.load()
 
     private val harvestDir = File(app.filesDir, "harvest")
     private val exportDir = File(app.filesDir, "exports")
@@ -479,15 +691,22 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
         )
     )
 
-    private val _uiState = MutableStateFlow(StudioUiState())
+    private val _uiState = MutableStateFlow(
+        StudioUiState(
+            indicatorSettings = initialPersistedSettings.indicatorSettings,
+            chartPaneSettings = initialPersistedSettings.chartPaneSettings
+        )
+    )
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
     private var periodicSyncJob: Job? = null
     private var marketSyncJob: Job? = null
     private var closedBarEvalJob: Job? = null
+    private var indicatorRebuildJob: Job? = null
     private var universeLoadJob: Job? = null
 
     init {
+        tickConflation.setCadenceMs(initialPersistedSettings.chartPaneSettings.conflationCadenceMs)
         tickConflation.start()
         observeInternalFlows()
         loadSymbolUniverse()
@@ -593,6 +812,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
 
         marketSyncJob?.cancel()
         closedBarEvalJob?.cancel()
+        indicatorRebuildJob?.cancel()
         tickConflation.clearPending()
         latestTelemetryBuffer.clearActive()
         if (prevSym != normSym || prevTfStr != tfStr) {
@@ -627,8 +847,12 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                 latestTelemetry = null,
                 oiStatus = if (timeframe == Timeframe.TF_1M) OiAvailabilityStatus.CADENCE_MISMATCH else OiAvailabilityStatus.LOADING,
                 returnToLatestToken = it.returnToLatestToken + 1,
+                clearAnnotationsToken = it.clearAnnotationsToken + 1,
                 crosshairOpenTimeMs = null,
                 crosshairPrice = null,
+                crosshairPane = CrosshairPane.MAIN,
+                crosshairSubPaneValue = null,
+                measureRange = null,
                 errorMessage = null,
                 priceDecimals = restClient.exchangeInfoCache.priceDecimalsFor(normSym)
             )
@@ -818,7 +1042,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
 
-            val settings = _uiState.value.indicatorSettings
+            var settingsUsed = _uiState.value.indicatorSettings
             var chartBundle = withContext(Dispatchers.Default) {
                 BarAlignedTelemetrySeriesBuilder.build(
                     candles = klinesSnapshot,
@@ -829,8 +1053,13 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                     premiumIndex = session.premiumIndex,
                     latestConfirmedStage = row.confirmedStage,
                     latestIsChoppy = row.isChoppy,
-                    settings = settings,
-                    latestPolarityAgeBars = row.polarityAgeBars
+                    settings = settingsUsed,
+                    latestPolarityAgeBars = row.polarityAgeBars,
+                    latestStructuralScore = row.card8.structuralDirectionScore,
+                    latestTacticalScore = row.card8.tacticalDirectionScore,
+                    latestInventoryScore = row.card8.inventoryScore,
+                    latestCrowdingScore = row.card8.crowdingRiskScore,
+                    latestTradeabilityScore = row.card8.tradeabilityScore
                 )
             }
             if (marketSyncGeneration.get() != syncGeneration ||
@@ -845,6 +1074,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
             val sessionLastOpen = latestSessionKlines.lastOrNull()?.openTime ?: -1L
             if (sessionLastOpen > snapLastOpen && session.activeTimeframe.equals(tfStr, ignoreCase = true)) {
                 klinesSnapshot = latestSessionKlines
+                settingsUsed = _uiState.value.indicatorSettings
                 chartBundle = withContext(Dispatchers.Default) {
                     BarAlignedTelemetrySeriesBuilder.build(
                         candles = klinesSnapshot,
@@ -855,8 +1085,35 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                         premiumIndex = session.premiumIndex,
                         latestConfirmedStage = row.confirmedStage,
                         latestIsChoppy = row.isChoppy,
-                        settings = _uiState.value.indicatorSettings,
-                        latestPolarityAgeBars = row.polarityAgeBars
+                        settings = settingsUsed,
+                        latestPolarityAgeBars = row.polarityAgeBars,
+                        latestStructuralScore = row.card8.structuralDirectionScore,
+                        latestTacticalScore = row.card8.tacticalDirectionScore,
+                        latestInventoryScore = row.card8.inventoryScore,
+                        latestCrowdingScore = row.card8.crowdingRiskScore,
+                        latestTradeabilityScore = row.card8.tradeabilityScore
+                    )
+                }
+                if (marketSyncGeneration.get() != syncGeneration ||
+                    _uiState.value.activeSymbol != symbol ||
+                    _uiState.value.activeTimeframe != timeframe
+                ) return
+            }
+
+            // If user modified indicator settings while REST build was in flight, refresh indicator
+            // overlays once with the latest settings so REST never reverts a live settings tweak.
+            val latestSettings = _uiState.value.indicatorSettings
+            if (latestSettings.requiresAnyEngineRecompute(chartBundle.computedSettings ?: settingsUsed) &&
+                chartBundle.candles.isNotEmpty()
+            ) {
+                val latestOi = session.openInterestHist.toList()
+                chartBundle = withContext(Dispatchers.Default) {
+                    rebuildBundleIndicators(
+                        bundle = chartBundle,
+                        candles = chartBundle.candles,
+                        openInterestHist = latestOi,
+                        timeframe = tfStr,
+                        targetSettings = latestSettings
                     )
                 }
                 if (marketSyncGeneration.get() != syncGeneration ||
@@ -910,12 +1167,30 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
             val finalLivePrice = chartBundle.candles.lastOrNull()?.close?.takeIf {
                 sessionLastOpen > snapLastOpen && it > 0.0
             } ?: livePrice
+            var needsFollowupRecompute = false
+            var refreshedSnapshotToPublish: TelemetrySnapshot? = null
             _uiState.update {
+                needsFollowupRecompute = false
+                refreshedSnapshotToPublish = null
                 if (marketSyncGeneration.get() == syncGeneration && it.activeSymbol == symbol && it.activeTimeframe == timeframe) {
                     val curLastOpen = it.chartBundle.candles.lastOrNull()?.openTime ?: -1L
                     val newLastOpen = chartBundle.candles.lastOrNull()?.openTime ?: -1L
                     val keepExistingBundle = curLastOpen > newLastOpen && it.chartBundle.candles.isNotEmpty()
-                    val effectiveBundle = if (keepExistingBundle) it.chartBundle else chartBundle
+                    val effectiveBundle = if (keepExistingBundle) {
+                        it.chartBundle
+                    } else {
+                        reconcileIncomingBundleWithCurrentIndicators(
+                            currentBundle = it.chartBundle,
+                            incomingBundle = chartBundle,
+                            targetSettings = it.indicatorSettings
+                        )
+                    }
+                    val appliedSettings = effectiveBundle.computedSettings
+                    if (effectiveBundle.candles.isNotEmpty() &&
+                        (appliedSettings == null || it.indicatorSettings.requiresAnyEngineRecompute(appliedSettings))
+                    ) {
+                        needsFollowupRecompute = true
+                    }
                     val newerWsPriceArrived = wsLivePriceSeq.get() > wsPriceSeqAtMerge && it.livePrice > 0.0
                     val newerWsMarkArrived = wsMarkSeq.get() > wsMarkSeqAtMerge && it.markPrice != null && it.markPrice > 0.0
                     val (reconciledPrice, reconciledTick) = reconcileRestSyncUiPriceAndTick(
@@ -928,6 +1203,13 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                         newerWsPriceArrivedAfterMerge = newerWsPriceArrived
                     )
                     val keepNewerTelemetry = keepExistingBundle || !published
+                    val effectiveSnapshot = if (keepNewerTelemetry) {
+                        it.latestTelemetry
+                    } else if (effectiveBundle !== chartBundle) {
+                        syncSnapshotIndicators(snapshot, effectiveBundle).also { refreshedSnapshotToPublish = it }
+                    } else {
+                        snapshot
+                    }
                     it.copy(
                         isLoadingChart = false,
                         errorMessage = null,
@@ -938,11 +1220,15 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                         fundingRatePct = if (newerWsMarkArrived) it.fundingRatePct else effectivePremiumIndex?.fundingRateDouble?.times(100.0),
                         chartBundle = effectiveBundle,
                         oiStatus = resolvedOiStatus,
-                        latestTelemetry = if (keepNewerTelemetry) it.latestTelemetry else snapshot,
+                        latestTelemetry = effectiveSnapshot,
                         btcContextStage = lastBtcContext?.btcConfirmedStage,
                         btcContextChange24h = lastBtcContext?.btcChange24hPct
                     )
                 } else it
+            }
+            refreshedSnapshotToPublish?.let { latestTelemetryBuffer.publishIfNotRegressing(it) }
+            if (needsFollowupRecompute) {
+                scheduleIndicatorRecompute(_uiState.value.indicatorSettings)
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err
@@ -1116,7 +1402,8 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                             _uiState.value.activeTimeframe != tfAtLaunch
                         ) return@launch
                         lastActiveRow = row
-                        val chartBundle = withContext(Dispatchers.Default) {
+                        val settingsUsed = _uiState.value.indicatorSettings
+                        var chartBundle = withContext(Dispatchers.Default) {
                             BarAlignedTelemetrySeriesBuilder.build(
                                 candles = session.klines,
                                 timeframe = tfStr,
@@ -1126,18 +1413,46 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                                 premiumIndex = session.premiumIndex,
                                 latestConfirmedStage = row.confirmedStage,
                                 latestIsChoppy = row.isChoppy,
-                                settings = _uiState.value.indicatorSettings,
-                                latestPolarityAgeBars = row.polarityAgeBars
+                                settings = settingsUsed,
+                                latestPolarityAgeBars = row.polarityAgeBars,
+                                latestStructuralScore = row.card8.structuralDirectionScore,
+                                latestTacticalScore = row.card8.tacticalDirectionScore,
+                                latestInventoryScore = row.card8.inventoryScore,
+                                latestCrowdingScore = row.card8.crowdingRiskScore,
+                                latestTradeabilityScore = row.card8.tradeabilityScore
                             )
                         }
                         if (marketSyncGeneration.get() != syncGenAtLaunch ||
                             _uiState.value.activeSymbol != activeSym ||
                             _uiState.value.activeTimeframe != tfAtLaunch
                         ) return@launch
+                        val latestSettings = _uiState.value.indicatorSettings
+                        if (latestSettings.requiresAnyEngineRecompute(chartBundle.computedSettings ?: settingsUsed) &&
+                            chartBundle.candles.isNotEmpty()
+                        ) {
+                            val latestOi = session.openInterestHist.toList()
+                            chartBundle = withContext(Dispatchers.Default) {
+                                rebuildBundleIndicators(
+                                    bundle = chartBundle,
+                                    candles = chartBundle.candles,
+                                    openInterestHist = latestOi,
+                                    timeframe = tfStr,
+                                    targetSettings = latestSettings
+                                )
+                            }
+                            if (marketSyncGeneration.get() != syncGenAtLaunch ||
+                                _uiState.value.activeSymbol != activeSym ||
+                                _uiState.value.activeTimeframe != tfAtLaunch
+                            ) return@launch
+                        }
                         val closedSnap = buildSnapshot(session, row, chartBundle, nowMs, explicitClosedCandle = closedCandleToEval)
                         val published = latestTelemetryBuffer.publishIfNotRegressing(closedSnap)
                         harvester.onClosedBar(closedSnap)
+                        var needsFollowupRecompute = false
+                        var refreshedClosedToPublish: TelemetrySnapshot? = null
                         _uiState.update {
+                            needsFollowupRecompute = false
+                            refreshedClosedToPublish = null
                             if (marketSyncGeneration.get() == syncGenAtLaunch &&
                                 it.activeSymbol == activeSym &&
                                 it.activeTimeframe == tfAtLaunch
@@ -1147,23 +1462,45 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                                 if (curLastOpen > newLastOpen && it.chartBundle.candles.isNotEmpty()) {
                                     it
                                 } else {
+                                    val effectiveBundle = reconcileIncomingBundleWithCurrentIndicators(
+                                        currentBundle = it.chartBundle,
+                                        incomingBundle = chartBundle,
+                                        targetSettings = it.indicatorSettings
+                                    )
+                                    val appliedSettings = effectiveBundle.computedSettings
+                                    if (effectiveBundle.candles.isNotEmpty() &&
+                                        (appliedSettings == null || it.indicatorSettings.requiresAnyEngineRecompute(appliedSettings))
+                                    ) {
+                                        needsFollowupRecompute = true
+                                    }
                                     val (reconciledPrice, reconciledTick) = reconcileRestSyncUiPriceAndTick(
                                         currentLivePrice = it.livePrice,
                                         currentLiveTick = it.liveChartTick,
-                                        restResolvedLivePrice = chartBundle.candles.lastOrNull()?.close ?: it.livePrice,
-                                        chartBundleTrailing = chartBundle.candles.lastOrNull(),
+                                        restResolvedLivePrice = effectiveBundle.candles.lastOrNull()?.close ?: it.livePrice,
+                                        chartBundleTrailing = effectiveBundle.candles.lastOrNull(),
                                         symbol = activeSym,
                                         timeframe = tfStr,
                                         newerWsPriceArrivedAfterMerge = true
                                     )
+                                    val effectiveTelemetry = if (!published) {
+                                        it.latestTelemetry
+                                    } else if (effectiveBundle !== chartBundle) {
+                                        syncSnapshotIndicators(closedSnap, effectiveBundle).also { refreshedClosedToPublish = it }
+                                    } else {
+                                        closedSnap
+                                    }
                                     it.copy(
                                         livePrice = reconciledPrice,
                                         liveChartTick = reconciledTick,
-                                        chartBundle = chartBundle,
-                                        latestTelemetry = if (published) closedSnap else it.latestTelemetry
+                                        chartBundle = effectiveBundle,
+                                        latestTelemetry = effectiveTelemetry
                                     )
                                 }
                             } else it
+                        }
+                        refreshedClosedToPublish?.let { latestTelemetryBuffer.publishIfNotRegressing(it) }
+                        if (needsFollowupRecompute) {
+                            scheduleIndicatorRecompute(_uiState.value.indicatorSettings)
                         }
                     }
                 }
@@ -1335,57 +1672,287 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- User Controls ---
 
-    fun setPane2Mode(mode: Pane2Mode) = _uiState.update { it.copy(pane2Mode = mode) }
-    fun setPane3Mode(mode: Pane3Mode) = _uiState.update { it.copy(pane3Mode = mode) }
-    fun setRegimeShadeMode(mode: RegimeShadeMode) = _uiState.update { it.copy(regimeShadeMode = mode) }
+    fun setPane2Mode(mode: Pane2Mode) = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(pane2Mode = mode, showPane2 = true)
+    )
+
+    fun setPane3Mode(mode: Pane3Mode) = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(pane3Mode = mode, showPane3 = true)
+    )
+
+    fun setRegimeShadeMode(mode: RegimeShadeMode) = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(regimeShadeMode = mode)
+    )
+
     fun requestReturnToLatest() = _uiState.update { it.copy(returnToLatestToken = it.returnToLatestToken + 1) }
-    fun updateCrosshair(openTimeMs: Long?, price: Double?) = _uiState.update {
-        it.copy(crosshairOpenTimeMs = openTimeMs, crosshairPrice = price)
+    fun updateCrosshair(
+        openTimeMs: Long?,
+        price: Double?,
+        pane: CrosshairPane = CrosshairPane.MAIN,
+        subPaneValue: Double? = null
+    ) = _uiState.update {
+        it.copy(
+            crosshairOpenTimeMs = openTimeMs,
+            crosshairPrice = price,
+            crosshairPane = if (openTimeMs == null) CrosshairPane.MAIN else pane,
+            crosshairSubPaneValue = if (openTimeMs == null) null else subPaneValue
+        )
     }
-    fun toggleRavv() = _uiState.update { it.copy(showRavv = !it.showRavv) }
-    fun toggleRavvBarColors() = _uiState.update { it.copy(showRavvBarColors = !it.showRavvBarColors) }
-    fun toggleIndicatorAxisPills() = _uiState.update { it.copy(showIndicatorAxisPills = !it.showIndicatorAxisPills) }
-    fun toggleBtcContext() {
-        val nextEnabled = !_uiState.value.includeBtcContext
-        val currentState = _uiState.value
-        if (!nextEnabled && currentState.activeSymbol != "BTCUSDT") {
-            hysteresisTracker.remove("BTCUSDT", currentState.activeTimeframe.apiValue)
+
+    fun toggleCrosshairLock() = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(
+            crosshairLockEnabled = !_uiState.value.crosshairLockEnabled
+        )
+    )
+
+    fun toggleCrosshairMagnet() = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(
+            crosshairMagnetEnabled = !_uiState.value.crosshairMagnetEnabled
+        )
+    )
+
+    fun toggleMeasureMode() {
+        var paneSettingsToPersist: ChartPaneSettings? = null
+        _uiState.update { state ->
+            paneSettingsToPersist = null
+            val next = !state.measureModeEnabled
+            val nextPaneSettings = if (next && state.crosshairLockEnabled) {
+                state.chartPaneSettings.copy(crosshairLockEnabled = false).also {
+                    paneSettingsToPersist = it
+                }
+            } else {
+                state.chartPaneSettings
+            }
+            state.copy(
+                measureModeEnabled = next,
+                chartPaneSettings = nextPaneSettings,
+                measureRange = if (!next) null else state.measureRange
+            )
+        }
+        paneSettingsToPersist?.let { settingsStore.saveChartPaneSettings(it) }
+    }
+
+    fun updateMeasureRange(range: ChartMeasureRange?) = _uiState.update {
+        it.copy(measureRange = range)
+    }
+
+    fun clearChartAnnotations() = _uiState.update {
+        it.copy(
+            crosshairOpenTimeMs = null,
+            crosshairPrice = null,
+            crosshairPane = CrosshairPane.MAIN,
+            crosshairSubPaneValue = null,
+            measureRange = null,
+            clearAnnotationsToken = it.clearAnnotationsToken + 1
+        )
+    }
+
+    fun toggleRavv() = updateIndicatorSettings(
+        _uiState.value.indicatorSettings.copy(ravvEnabled = !_uiState.value.showRavv)
+    )
+
+    fun toggleRavvBarColors() = updateIndicatorSettings(
+        _uiState.value.indicatorSettings.copy(ravvShowCandleColors = !_uiState.value.showRavvBarColors)
+    )
+
+    fun toggleIndicatorAxisPills() = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(showIndicatorAxisPills = !_uiState.value.showIndicatorAxisPills)
+    )
+
+    fun toggleBtcContext() = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(includeBtcContext = !_uiState.value.includeBtcContext)
+    )
+
+    fun setConflationCadenceMs(cadenceMs: Long) = updateChartPaneSettings(
+        _uiState.value.chartPaneSettings.copy(conflationCadenceMs = cadenceMs)
+    )
+
+    fun updateChartPaneSettings(settings: ChartPaneSettings, persist: Boolean = true) {
+        val clean = settings.validated()
+        val prevState = _uiState.value
+        val prev = prevState.chartPaneSettings
+        if (clean == prev) return
+
+        if (persist) {
+            settingsStore.saveChartPaneSettings(clean)
+        }
+
+        if (clean.conflationCadenceMs != prev.conflationCadenceMs) {
+            tickConflation.setCadenceMs(clean.conflationCadenceMs)
+        }
+
+        val btcContextChanged = clean.includeBtcContext != prev.includeBtcContext
+        if (btcContextChanged && !clean.includeBtcContext && prevState.activeSymbol != "BTCUSDT") {
+            hysteresisTracker.remove("BTCUSDT", prevState.activeTimeframe.apiValue)
             lastBtcContext = null
         }
-        _uiState.update { it.copy(includeBtcContext = nextEnabled) }
-        val st = _uiState.value
-        val syncGen = marketSyncGeneration.get()
-        viewModelScope.launch { syncTelemetryOnce(st.activeSymbol, st.activeTimeframe, isInitial = false, syncGeneration = syncGen) }
+
+        val oiFlowSeriesChanged = clean.pane2Mode == Pane2Mode.OI_FLOW && (
+            clean.showOiDeltaHist != prev.showOiDeltaHist ||
+                clean.showOi20Line != prev.showOi20Line ||
+                clean.showOfDeltaLine != prev.showOfDeltaLine ||
+                clean.showEffortLine != prev.showEffortLine
+            )
+        val pane2Invalidated = clean.pane2Mode != prev.pane2Mode || !clean.showPane2 || oiFlowSeriesChanged
+        val pane3Invalidated = clean.pane3Mode != prev.pane3Mode || !clean.showPane3
+
+        _uiState.update { state ->
+            val clearSubCrosshair = (pane2Invalidated && state.crosshairPane == CrosshairPane.PANE_2) ||
+                (pane3Invalidated && state.crosshairPane == CrosshairPane.PANE_3)
+            state.copy(
+                chartPaneSettings = clean,
+                measureModeEnabled = if (clean.crosshairLockEnabled) false else state.measureModeEnabled,
+                crosshairPane = if (clearSubCrosshair) CrosshairPane.MAIN else state.crosshairPane,
+                crosshairSubPaneValue = if (clearSubCrosshair) null else state.crosshairSubPaneValue,
+                btcContextStage = if (!clean.includeBtcContext) null else state.btcContextStage,
+                btcContextChange24h = if (!clean.includeBtcContext) null else state.btcContextChange24h
+            )
+        }
+
+        if (btcContextChanged) {
+            val st = _uiState.value
+            val syncGen = marketSyncGeneration.get()
+            viewModelScope.launch {
+                syncTelemetryOnce(st.activeSymbol, st.activeTimeframe, isInitial = false, syncGeneration = syncGen)
+            }
+        }
     }
 
-    fun setConflationCadenceMs(cadenceMs: Long) {
-        val clamped = cadenceMs.coerceIn(TickConflationBuffer.MIN_CADENCE_MS, TickConflationBuffer.MAX_CADENCE_MS)
-        tickConflation.setCadenceMs(clamped)
-        _uiState.update { it.copy(conflationCadenceMs = clamped) }
+    fun resetSettingsTab(tab: IndicatorSettingsTab) {
+        val reset = settingsStore.resetTab(tab)
+        when (tab) {
+            IndicatorSettingsTab.RAVV,
+            IndicatorSettingsTab.TSI,
+            IndicatorSettingsTab.RIT -> updateIndicatorSettings(reset.indicatorSettings, persist = false)
+            IndicatorSettingsTab.CHART_PANES -> updateChartPaneSettings(reset.chartPaneSettings, persist = false)
+        }
     }
 
-    fun updateIndicatorSettings(settings: IndicatorSettings) {
-        _uiState.update { it.copy(indicatorSettings = settings) }
+    fun updateIndicatorSettings(settings: IndicatorSettings, persist: Boolean = true) {
+        val clean = settings.validated()
+        val prev = _uiState.value.indicatorSettings
+        if (clean == prev) return
+
+        if (persist) {
+            settingsStore.saveIndicatorSettings(clean)
+        }
+        _uiState.update { state ->
+            val clearSubCrosshair = shouldClearSubPaneCrosshairForIndicatorChange(
+                prev = state.indicatorSettings,
+                next = clean,
+                crosshairPane = state.crosshairPane,
+                pane2Mode = state.pane2Mode,
+                pane3Mode = state.pane3Mode
+            )
+            state.copy(
+                indicatorSettings = clean,
+                crosshairPane = if (clearSubCrosshair) CrosshairPane.MAIN else state.crosshairPane,
+                crosshairSubPaneValue = if (clearSubCrosshair) null else state.crosshairSubPaneValue
+            )
+        }
+        scheduleIndicatorRecompute(clean)
+    }
+
+    private fun scheduleIndicatorRecompute(targetSettings: IndicatorSettings) {
+        val clean = targetSettings.validated()
+        // Always bump revision and cancel any in-flight rebuild before checking whether a new
+        // compute is needed: reverting a parameter back to `applied` while an older rebuild is
+        // still running must invalidate that older job so it cannot commit stale values.
+        val rev = indicatorSettingsRevision.incrementAndGet()
+        indicatorRebuildJob?.cancel()
+
         val st = _uiState.value
-        val row = lastActiveRow ?: return
-        val session = sessionFor(st.activeSymbol)
-        viewModelScope.launch {
-            val rebuilt = withContext(Dispatchers.Default) {
-                BarAlignedTelemetrySeriesBuilder.build(
-                    candles = session.klines,
-                    timeframe = st.activeTimeframe.apiValue,
-                    openInterestHist = session.openInterestHist,
-                    topTraderPosition = session.topTraderPosition,
-                    globalLongShort = session.globalLongShort,
-                    premiumIndex = session.premiumIndex,
-                    latestConfirmedStage = row.confirmedStage,
-                    latestIsChoppy = row.isChoppy,
-                    settings = settings,
-                    latestPolarityAgeBars = row.polarityAgeBars
+        val activeSym = st.activeSymbol
+        val activeTf = st.activeTimeframe
+        val session = sessionFor(activeSym)
+        val baseBundle = st.chartBundle
+        val candles = baseBundle.candles
+        if (candles.isEmpty()) return
+
+        val applied = baseBundle.computedSettings
+        val candlesMismatch = baseBundle.ravv.size != candles.size ||
+            baseBundle.rawIntensity.size != candles.size ||
+            baseBundle.tsi.size != candles.size
+        if (applied != null && !candlesMismatch && !clean.requiresAnyEngineRecompute(applied)) {
+            return
+        }
+
+        indicatorRebuildJob = viewModelScope.launch {
+            val oiSnapshot = session.openInterestHist.toList()
+            var rebuilt = withContext(Dispatchers.Default) {
+                rebuildBundleIndicators(
+                    bundle = baseBundle,
+                    candles = candles,
+                    openInterestHist = oiSnapshot,
+                    timeframe = activeTf.apiValue,
+                    targetSettings = clean
                 )
             }
-            if (_uiState.value.activeSymbol == st.activeSymbol && _uiState.value.activeTimeframe == st.activeTimeframe) {
-                _uiState.update { it.copy(chartBundle = rebuilt) }
+            if (indicatorSettingsRevision.get() != rev) return@launch
+            val cur = _uiState.value
+            if (cur.activeSymbol != activeSym || cur.activeTimeframe != activeTf) return@launch
+
+            val liveCandles = cur.chartBundle.candles
+            if (liveCandles.isNotEmpty() &&
+                (liveCandles.size != rebuilt.candles.size ||
+                    liveCandles.firstOrNull()?.openTime != rebuilt.candles.firstOrNull()?.openTime ||
+                    liveCandles.lastOrNull()?.openTime != rebuilt.candles.lastOrNull()?.openTime)
+            ) {
+                val latestOi = session.openInterestHist.toList()
+                rebuilt = withContext(Dispatchers.Default) {
+                    rebuildBundleIndicators(
+                        bundle = cur.chartBundle,
+                        candles = liveCandles,
+                        openInterestHist = latestOi,
+                        timeframe = activeTf.apiValue,
+                        targetSettings = clean
+                    )
+                }
+            }
+            if (indicatorSettingsRevision.get() != rev) return@launch
+
+            var telemetryToPublish: TelemetrySnapshot? = null
+            var retryNeeded = false
+            _uiState.update { state ->
+                telemetryToPublish = null
+                retryNeeded = false
+                if (indicatorSettingsRevision.get() != rev ||
+                    state.activeSymbol != activeSym ||
+                    state.activeTimeframe != activeTf
+                ) {
+                    state
+                } else {
+                    val updatedBundle = applyRebuiltIndicatorsIfMatching(
+                        currentBundle = state.chartBundle,
+                        rebuilt = rebuilt,
+                        currentTargetSettings = state.indicatorSettings,
+                        rebuiltSettings = clean
+                    )
+                    if (updatedBundle == null) {
+                        if (state.chartBundle.candles.isNotEmpty()) {
+                            retryNeeded = true
+                        }
+                        state
+                    } else {
+                        val updatedTelemetry = state.latestTelemetry?.let { snap ->
+                            val closedOpenMs = snap.closedCandle.openTime
+                            snap.copy(
+                                ravv = updatedBundle.ravv.lastOrNull { it.openTimeMs == closedOpenMs } ?: updatedBundle.ravv.lastOrNull(),
+                                rawIntensity = updatedBundle.rawIntensity.lastOrNull { it.openTimeMs == closedOpenMs } ?: updatedBundle.rawIntensity.lastOrNull(),
+                                tsi = updatedBundle.tsi.lastOrNull { it.openTimeMs == closedOpenMs } ?: updatedBundle.tsi.lastOrNull()
+                            )
+                        }
+                        telemetryToPublish = updatedTelemetry
+                        state.copy(
+                            chartBundle = updatedBundle,
+                            latestTelemetry = updatedTelemetry
+                        )
+                    }
+                }
+            }
+            telemetryToPublish?.let { latestTelemetryBuffer.publishIfNotRegressing(it) }
+            if (retryNeeded && indicatorSettingsRevision.get() == rev) {
+                scheduleIndicatorRecompute(_uiState.value.indicatorSettings)
             }
         }
     }
@@ -1436,6 +2003,57 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
                 _uiState.update { it.copy(statusMessage = "Rejected: ${result.reason}") }
         }
         return result
+    }
+
+    fun placeQuickLimitOrder(side: OrderSide, limitPrice: Double): OrderActionResult {
+        val st = _uiState.value
+        val defaultLev = 3
+        val feeFrac = defaultLev * (PaperPosition.DEFAULT_TAKER_FEE_RATE_PCT / 100.0)
+        val maxSafeMargin = floor(st.account.freeEquityUsd / (1.0 + feeFrac)).coerceAtLeast(0.0)
+        val quickMargin = if (maxSafeMargin >= 10.0) min(500.0, maxSafeMargin) else 500.0
+        return executeOrder(
+            side = side,
+            orderType = OrderType.LIMIT,
+            leverage = defaultLev,
+            marginUsd = quickMargin,
+            limitPrice = limitPrice,
+            stopLossPrice = null,
+            takeProfitPrice = null,
+            entryTag = EntryTag.OTHER_DISCRETIONARY,
+            note = "Crosshair quick limit"
+        )
+    }
+
+    fun quickSetPositionSl(positionId: String, newSlPrice: Double): Boolean {
+        val st = _uiState.value
+        val pos = st.account.openPositions.firstOrNull { it.id == positionId } ?: return false
+        val ok = paperEngine.updateSlTp(positionId, newSlPrice, pos.takeProfitPrice)
+        _uiState.update {
+            it.copy(
+                statusMessage = if (ok) {
+                    "${pos.side.label} SL set @ ${formatPriceShort(newSlPrice, st.priceDecimals)}"
+                } else {
+                    "Rejected: ${pos.side.label} SL must be ${if (pos.side == OrderSide.LONG) "below" else "above"} live price"
+                }
+            )
+        }
+        return ok
+    }
+
+    fun quickSetPositionTp(positionId: String, newTpPrice: Double): Boolean {
+        val st = _uiState.value
+        val pos = st.account.openPositions.firstOrNull { it.id == positionId } ?: return false
+        val ok = paperEngine.updateSlTp(positionId, pos.stopLossPrice, newTpPrice)
+        _uiState.update {
+            it.copy(
+                statusMessage = if (ok) {
+                    "${pos.side.label} TP set @ ${formatPriceShort(newTpPrice, st.priceDecimals)}"
+                } else {
+                    "Rejected: ${pos.side.label} TP must be ${if (pos.side == OrderSide.LONG) "above" else "below"} live price"
+                }
+            )
+        }
+        return ok
     }
 
     fun cancelLimitOrder(orderId: String) {
@@ -1489,6 +2107,7 @@ class TradingStudioViewModel(app: Application) : AndroidViewModel(app) {
         periodicSyncJob?.cancel()
         marketSyncJob?.cancel()
         closedBarEvalJob?.cancel()
+        indicatorRebuildJob?.cancel()
         universeLoadJob?.cancel()
         tickConflation.stop()
         wsManager.stop()
